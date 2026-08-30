@@ -1,0 +1,8 @@
+# The bench keeps no build output of its own - everything it produces lives in
+# WSL under /opt/bench. These are only ever local scratch.
+*.log
+*.tmp
+
+# prebuilt/<kernel>/*.ko is deliberately NOT ignored. Those stripped modules are
+# the whole reason a second machine with the same WSL kernel skips a 20-30 minute
+# kernel build, so they belong in the repository.

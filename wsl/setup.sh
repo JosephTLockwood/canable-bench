@@ -1,0 +1,276 @@
+#!/bin/bash
+# One-time WSL setup for the CANable bench. Run as root.
+#   setup.sh                 full setup
+#   setup.sh --natives-only  just refresh the CTRE hardware natives
+#
+# Idempotent: safe to re-run.
+set -u
+
+# Two separate paths, because the bench is its own project and lives outside the
+# robot code:
+#   PROJECT_WIN - the student's robot project (vendordeps live here)
+#   BENCH_WIN   - this harness (prebuilt kernel modules and wsl/*.sh live here)
+# Neither has a default. There used to be one pointing at the machine this was
+# written on, which on anyone else's computer meant setup failed naming a
+# stranger's home directory - or, worse on a shared image, silently found a
+# different checkout. Both callers always pass them.
+PROJECT_WIN="${PROJECT_WIN:-}"
+BENCH_WIN="${BENCH_WIN:-}"
+[ -n "$PROJECT_WIN" ] || { echo "   [FAIL] PROJECT_WIN is not set. Run setup.ps1 rather than this script directly." >&2; exit 1; }
+[ -n "$BENCH_WIN" ]   || { echo "   [FAIL] BENCH_WIN is not set. Run setup.ps1 rather than this script directly." >&2; exit 1; }
+BENCH=/opt/bench
+BENCH_USER="${BENCH_USER:-frc}"
+K="$(uname -r)"
+KVER="${K%-microsoft-standard-WSL2}"
+
+ok()   { echo "   [ok]   $*"; }
+info() { echo "   $*"; }
+warn() { echo "   [warn] $*"; }
+die()  { echo "   [FAIL] $*" >&2; exit 1; }
+step() { echo ""; echo "== $*"; }
+
+[ "$(id -u)" = "0" ] || die "must run as root (wsl -u root)"
+[ -d "$PROJECT_WIN/vendordeps" ] || die "no vendordeps/ at $PROJECT_WIN - is that a WPILib project?"
+[ -d "$BENCH_WIN/wsl" ]          || die "canable-bench not found at $BENCH_WIN"
+
+# ---------------------------------------------------------------- natives ---
+fetch_natives() {
+  local vdj pver maven
+  vdj="$(ls "$PROJECT_WIN"/vendordeps/Phoenix6-*.json 2>/dev/null | head -1)"
+  [ -n "$vdj" ] || die "no Phoenix6 vendordep found in $PROJECT_WIN/vendordeps"
+  pver="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$vdj")" \
+    || die "could not read version from $(basename "$vdj")"
+  maven="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["mavenUrls"][0].rstrip("/"))' "$vdj")"
+  info "Phoenix version $pver"
+
+  # Validate BOTH halves. A VERSION file next to only one of them would let
+  # run-robot.sh overlay a hardware Phoenix6 onto a simulation PhoenixTools.
+  # BENCH_FORCE_NATIVES makes -RefreshNatives mean what it says. Without it the
+  # switch refreshed only the WPILib side while these CTRE libraries stayed cached
+  # on a version STRING - so a re-published alpha (which is how alphas work) left
+  # you with hardware .so files that no longer matched the jar, and no way to say so.
+  if [ "${BENCH_FORCE_NATIVES:-0}" != "1" ] \
+     && [ "$(cat $BENCH/hwnative/VERSION 2>/dev/null)" = "$pver" ] \
+     && [ -r "$BENCH/hwnative/api-cpp/linux/x86-64/shared/libCTRE_Phoenix6.so" ] \
+     && [ -r "$BENCH/hwnative/tools/linux/x86-64/shared/libCTRE_PhoenixTools.so" ]; then
+    ok "hardware natives already present for $pver"
+    return 0
+  fi
+
+  info "fetching linuxx86-64 hardware natives from CTRE maven"
+  rm -rf "$BENCH/hwnative"; mkdir -p "$BENCH/hwnative"
+  cd "$BENCH/hwnative" || die "cannot cd"
+  for a in api-cpp tools; do
+    curl -fsSL -o "$a.zip" "$maven/com/ctre/phoenix6/$a/$pver/$a-$pver-linuxx86-64.zip" \
+      || die "download failed: $a $pver (network? proxy? version exists?)"
+    unzip -oq "$a.zip" -d "$a" || die "unzip failed: $a"
+    rm -f "$a.zip"
+  done
+  # VERSION is written only once BOTH libraries are confirmed on disk - it is
+  # the marker run-robot.sh trusts, so it must never claim a partial fetch.
+  [ -r "$BENCH/hwnative/api-cpp/linux/x86-64/shared/libCTRE_Phoenix6.so" ] \
+    || die "libCTRE_Phoenix6.so missing after extract (archive layout changed?)"
+  [ -r "$BENCH/hwnative/tools/linux/x86-64/shared/libCTRE_PhoenixTools.so" ] \
+    || die "libCTRE_PhoenixTools.so missing after extract (archive layout changed?)"
+  echo "$pver" > "$BENCH/hwnative/VERSION"
+  ok "hardware natives staged for $pver"
+}
+
+if [ "${1:-}" = "--natives-only" ]; then
+  mkdir -p "$BENCH"
+  fetch_natives
+  chown -R "$BENCH_USER":"$BENCH_USER" "$BENCH" 2>/dev/null
+  exit 0
+fi
+
+echo "########################################################"
+echo "#  CANable bench setup"
+echo "#  kernel $K"
+echo "########################################################"
+
+# --------------------------------------------------------------- packages ---
+step "installing packages"
+export DEBIAN_FRONTEND=noninteractive
+# Distinguish "no network / proxy" from "package missing" - otherwise a failed
+# index refresh surfaces later as a confusing "apt install failed".
+apt-get update -qq >/dev/null 2>&1 \
+  || die "apt-get update failed - no network, or a proxy is blocking the Ubuntu archive"
+# gawk explicitly: bench-up.sh decodes CAN arbitration IDs with strtonum()/and(),
+# which are GNU extensions. Ubuntu's default awk is mawk and would fail silently.
+# psmisc is not optional even though it is usually present: bench-up.sh's slcand
+# retry calls `fuser -k` on the tty, and on an image without it that retry silently
+# kills nothing and the second slcand attempt fails for the same reason as the first.
+PKGS="can-utils rsync unzip curl kmod python3 joystick gawk binutils psmisc"
+apt-get install -y -qq $PKGS >/dev/null 2>&1 || die "apt install failed: $PKGS"
+ok "$PKGS"
+
+have_jdk25() {
+  [ -x /opt/jdk25/bin/javac ] && return 0
+  command -v javac >/dev/null 2>&1 && javac --version 2>/dev/null | grep -q '^javac 25' && return 0
+  return 1
+}
+if ! have_jdk25; then
+  info "installing JDK 25"
+  if apt-get install -y -qq openjdk-25-jdk-headless >/dev/null 2>&1; then
+    ok "openjdk-25 (apt)"
+  else
+    warn "apt has no openjdk-25; falling back to Temurin download"
+    curl -fsSL -o /tmp/jdk25.tar.gz \
+      "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+      || die "Temurin download failed"
+    mkdir -p /opt/jdk25 || die "cannot create /opt/jdk25"
+    tar xzf /tmp/jdk25.tar.gz -C /opt/jdk25 --strip-components=1 || die "Temurin extract failed"
+    rm -f /tmp/jdk25.tar.gz
+    ok "Temurin 25 -> /opt/jdk25"
+  fi
+else
+  ok "JDK 25 already present"
+fi
+
+# ------------------------------------------------------------ bench layout ---
+step "creating bench layout"
+# deps = a source-less Gradle project, used only to extract the Linux JNI natives
+# jni  = those natives, pristine; run = the jar built on Windows.
+# (stage3 was the old full copy of the student's repo. stage.sh removes it.)
+mkdir -p "$BENCH"/{modules,hwlib,hwnative,deps,jni,run}
+if ! id "$BENCH_USER" >/dev/null 2>&1; then
+  # No -u 1000. Anyone who installed Ubuntu-24.04 the normal way already has a user
+  # at 1000, and pinning it there made setup die outright ("UID 1000 is not unique")
+  # on exactly the machines most likely to exist. Nothing here needs a specific uid:
+  # /mnt/c is readable by any user, and the device groups are granted explicitly
+  # below.
+  useradd -m -s /bin/bash "$BENCH_USER" || die "useradd failed for '$BENCH_USER'"
+  ok "created user $BENCH_USER"
+else
+  ok "user $BENCH_USER exists"
+fi
+usermod -aG input,dialout,plugdev,video "$BENCH_USER"
+
+JH=/opt/jdk25
+if [ ! -x "$JH/bin/javac" ]; then
+  JC="$(command -v javac 2>/dev/null)"
+  # Without this guard an empty javac path collapses to "." through readlink and
+  # two dirnames, and setup would report success with JAVA_HOME=. - the real
+  # failure then surfaces much later as a confusing Gradle error.
+  [ -n "$JC" ] || die "no JDK on PATH and /opt/jdk25 is not usable - JDK install failed above"
+  JH="$(dirname "$(dirname "$(readlink -f "$JC")")")"
+fi
+[ -x "$JH/bin/javac" ] || die "resolved JAVA_HOME '$JH' has no bin/javac"
+echo "$JH" > "$BENCH/JAVA_HOME"
+ok "JAVA_HOME = $JH"
+
+# bench-up.sh reads this to repair ownership drift on every bring-up.
+echo "$BENCH_USER" > "$BENCH/BENCH_USER"
+
+if ! grep -q "^default=$BENCH_USER" /etc/wsl.conf 2>/dev/null; then
+  # Do NOT clobber the whole file. It is shared configuration - [boot] systemd=true,
+  # [automount] options, [network] hostname - and overwriting it wholesale silently
+  # undoes whatever else the machine relied on.
+  if [ -s /etc/wsl.conf ]; then
+    cp -f /etc/wsl.conf "/etc/wsl.conf.bench-backup" 2>/dev/null
+    if grep -q '^\[user\]' /etc/wsl.conf; then
+      # Replace an existing default= inside the [user] section, or add one to it.
+      if grep -q '^default=' /etc/wsl.conf; then
+        sed -i "s/^default=.*/default=$BENCH_USER/" /etc/wsl.conf \
+          || die "could not update the default user in /etc/wsl.conf"
+      else
+        sed -i "0,/^\[user\]/s//[user]\ndefault=$BENCH_USER/" /etc/wsl.conf \
+          || die "could not add a default user to /etc/wsl.conf"
+      fi
+    else
+      printf '\n[user]\ndefault=%s\n' "$BENCH_USER" >> /etc/wsl.conf \
+        || die "could not append to /etc/wsl.conf"
+    fi
+    ok "set $BENCH_USER as default WSL user (previous file kept at /etc/wsl.conf.bench-backup)"
+  else
+    printf '[user]\ndefault=%s\n' "$BENCH_USER" > /etc/wsl.conf \
+      || die "could not write /etc/wsl.conf"
+    ok "set $BENCH_USER as default WSL user (takes effect after 'wsl --shutdown')"
+  fi
+else
+  ok "default WSL user already $BENCH_USER"
+fi
+
+# ---------------------------------------------------------------- modules ---
+step "kernel modules for $K"
+PREBUILT="$BENCH_WIN/prebuilt/$K"
+NEEDED="slcan vcan vxcan gs_usb xpad joydev"
+
+stage_from_prebuilt() {
+  [ -d "$PREBUILT" ] || return 1
+  local missing=0
+  for m in $NEEDED; do [ -r "$PREBUILT/$m.ko" ] || missing=1; done
+  [ "$missing" = "0" ] || return 1
+  # vermagic must match this kernel exactly or insmod refuses.
+  local vm
+  vm="$(modinfo -F vermagic "$PREBUILT/slcan.ko" 2>/dev/null | awk '{print $1}')"
+  [ "$vm" = "$K" ] || { warn "prebuilt vermagic '$vm' != running '$K'"; return 1; }
+  cp -f "$PREBUILT"/*.ko "$BENCH/modules/"
+  return 0
+}
+
+build_from_source() {
+  local tag="linux-msft-wsl-$KVER" src=/usr/src/wsl-kernel
+  warn "no matching prebuilt modules - building from source (~20-30 min, ~12 GB)"
+  apt-get install -y -qq build-essential flex bison libssl-dev libelf-dev bc dwarves cpio git \
+    >/dev/null 2>&1 || die "apt install of build toolchain failed"
+  if [ ! -d "$src" ]; then
+    git clone --depth 1 --branch "$tag" \
+      https://github.com/microsoft/WSL2-Linux-Kernel.git "$src" \
+      || die "clone of $tag failed - does that tag exist for kernel $KVER?"
+    # Removing .git stops scripts/setlocalversion appending '+', which would
+    # break vermagic and make every module refuse to load.
+    rm -rf "$src/.git"
+  fi
+  cd "$src" || die "cannot cd $src"
+  zcat /proc/config.gz > .config || die "no /proc/config.gz"
+  scripts/config --module CONFIG_CAN_SLCAN --module CONFIG_CAN_VCAN \
+                 --module CONFIG_CAN_VXCAN --module CONFIG_CAN_GS_USB \
+                 --enable CONFIG_INPUT_JOYSTICK --module CONFIG_JOYSTICK_XPAD \
+                 --module CONFIG_INPUT_JOYDEV --module CONFIG_INPUT_EVDEV
+  make olddefconfig >/dev/null 2>&1
+  [ "$(make kernelrelease 2>/dev/null | tail -1)" = "$K" ] \
+    || die "kernelrelease mismatch - refusing to build modules that will not load"
+  make -j"$(nproc)" >/dev/null 2>&1 || die "kernel build failed (see $src)"
+  for p in drivers/net/can/slcan/slcan.ko drivers/net/can/vcan.ko drivers/net/can/vxcan.ko \
+           drivers/net/can/usb/gs_usb.ko drivers/input/joystick/xpad.ko drivers/input/joydev.ko; do
+    [ -f "$p" ] && cp -f "$p" "$BENCH/modules/"
+  done
+  strip --strip-debug "$BENCH/modules"/*.ko 2>/dev/null
+  mkdir -p "$PREBUILT" && cp -f "$BENCH/modules"/*.ko "$PREBUILT/" 2>/dev/null \
+    && ok "cached stripped modules into $BENCH_WIN/prebuilt/$K"
+  info "kernel tree left at $src (12 GB) - safe to delete once modules are cached"
+}
+
+if stage_from_prebuilt; then
+  ok "used prebuilt modules from repo (no kernel build needed)"
+else
+  build_from_source
+fi
+for m in $NEEDED; do
+  [ -r "$BENCH/modules/$m.ko" ] || die "missing module after staging: $m.ko"
+done
+ok "staged: $NEEDED"
+
+# ---------------------------------------------------------------- natives ---
+step "CTRE hardware natives"
+fetch_natives
+
+# ----------------------------------------------------------------- finish ---
+step "permissions"
+# sync-build.sh was retired when the harness stopped copying source into WSL.
+# An old copy left behind still runs, and would resurrect the hidden source tree.
+rm -f "$BENCH/sync-build.sh"
+cp -f "$BENCH_WIN/wsl/"*.sh "$BENCH/"
+sed -i 's/\r$//' "$BENCH"/*.sh
+chmod +x "$BENCH"/*.sh
+chown -R "$BENCH_USER":"$BENCH_USER" "$BENCH"
+ok "bench owned by $BENCH_USER"
+
+echo ""
+echo "########################################################"
+echo "#  setup complete"
+echo "#    modules   $BENCH/modules"
+echo "#    natives   $(cat $BENCH/hwnative/VERSION 2>/dev/null)"
+echo "#    java      $JH"
+echo "########################################################"

@@ -1,0 +1,15 @@
+# The .sh files are copied into WSL and executed there. A CRLF shebang makes the
+# kernel look for an interpreter called "/bin/bash\r", which fails as
+# "bad interpreter: No such file or directory". The harness strips CRs on the way
+# in as a belt-and-braces measure, but a fresh clone should be correct on disk so
+# that running one of them by hand also works.
+*.sh  text eol=lf
+
+# PowerShell is happy either way; keep it native to Windows since that is the only
+# place these run.
+*.ps1 text eol=crlf
+
+# Prebuilt kernel modules: never touch these.
+*.ko  binary
+
+*     text=auto
