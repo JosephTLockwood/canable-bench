@@ -13,3 +13,6 @@
 *.ko  binary
 
 *     text=auto
+
+# padd.py is copied into WSL and run there. Same CRLF trap as the shell scripts.
+*.py  text eol=lf

@@ -172,6 +172,40 @@ else
   ok "linux natives up to date ($(ls "$JNI"/*.so* | wc -l) libraries)"
 fi
 
+# --- reclaim gradle's copy of the natives --------------------------------------
+# Gradle leaves a byte-identical copy of everything now in $JNI behind in
+# $DEPS/build - about 250 MB of the ~760 MB this bench occupies. The refresh block
+# above is the only thing in the harness that ever reads it, and run-robot.sh opens
+# $DEPS for vendordeps/ and nothing else, so drop it now that the copy that matters
+# has been synced, verified and stamped.
+#
+# Outside that block on purpose, not inside it. Inside, the delete would only ever
+# run on the refresh path - and the tree that actually needs clearing is the one
+# left sitting next to an already-stamped $JNI, which is the UP-TO-DATE path: it is
+# every bench that ran before this code existed, and it is where we land if the rm
+# fails once - root-owned tree, full filesystem - and only takes on a later session.
+# Out here it is retried every session until it does. Sitting after the whole
+# if/else also keeps it strictly AFTER the FINGERPRINT write, so the
+# stamp-written-last sequence gains no new step it can be interrupted inside; and
+# because every failure up there leaves through die(), a refresh that went wrong
+# never reaches this line and its half-extracted tree stays on disk to look at.
+#
+# Only the EXTRACTED copy goes. The downloads live in the gradle module cache under
+# the bench user's home, so a later refresh re-extracts from local zips and never
+# returns to the network, and $DEPS/.gradle is left alone so gradle simply sees its
+# outputs are missing and re-runs the task. The price is that it can no longer skip
+# what did not move: a refresh re-extracts all 46 libraries rather than some.
+# Seconds, and rare - refreshes are gated on the content fingerprint above, which
+# is the stricter of the two tests, so nothing here was leaning on gradle's.
+#
+# Best effort rather than fatal. Every other check in this file guards something a
+# motor depends on and dies; this one guards disk, so it takes the same call - and
+# deliberately the same wording - as the stage3 removal at the top of the file.
+if [ -d "$DEPS/build" ]; then
+  info "reclaiming $(du -sh "$DEPS/build" 2>/dev/null | cut -f1) from gradle's extraction tree"
+  rm -rf "$DEPS/build" || warn "could not remove $DEPS/build - it is only wasted disk, carrying on"
+fi
+
 # --- install the jar -----------------------------------------------------------
 if [ "$JARSRC" = "-" ]; then
   info "natives only - no jar requested"

@@ -1,0 +1,47 @@
+{
+  "name": "canable-bench",
+  "displayName": "CANable Bench",
+  "description": "Run robot code against real CTRE hardware over a CANable adapter, from inside VS Code.",
+  "version": "0.1.0",
+  "publisher": "canable-bench",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:.wpilib/wpilib_preferences.json"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "canableBench.simulate",
+        "category": "WPILib",
+        "title": "CAN Simulate Robot Code"
+      },
+      {
+        "command": "canableBench.simulateController",
+        "category": "WPILib",
+        "title": "CAN Simulate Robot Code (with controller)"
+      },
+      {
+        "command": "canableBench.smokeTest",
+        "category": "WPILib",
+        "title": "CAN Bench: Verify the rig (no GUI, no motion)"
+      }
+    ],
+    "configuration": {
+      "title": "CANable Bench",
+      "properties": {
+        "canableBench.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Folder containing `run-bench.ps1`. Leave empty to use the path recorded when the bench installed this extension (`bench-path.txt` beside the extension). Set it only if you moved the bench."
+        }
+      }
+    }
+  }
+}

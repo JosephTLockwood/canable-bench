@@ -21,25 +21,27 @@ troubleshooting, and what the harness is doing under the hood.
 
 ## Commands
 
-Every command takes `-Project <path>` to work on a project other than the current
-directory.
+`setup.ps1` and `run-bench.ps1` take `-Project <path>` to work on a project other
+than the current directory.
 
 | Command | Purpose |
 |---|---|
 | `setup.ps1` | One-time machine setup. Idempotent. |
 | `run-bench.ps1` | Build on Windows, then run against hardware. |
 | `run-bench.ps1 -SmokeTest` | Verify the rig. No GUI, no motion. |
-| `run-bench.ps1 -Controller` | Also hand the gamepad to the sim. |
+| `run-bench.ps1 -Controller` | Stream an Xbox pad into the sim. It stays on Windows. |
 | `run-bench.ps1 -SkipBuild` | Relaunch the jar you already built. |
 | `run-bench.ps1 -RefreshNatives` | Re-extract the Linux JNI natives. |
-| `controller.ps1 status\|wsl\|windows` | Move the controller between Windows and the sim. |
+| `install-vscode.ps1` | Add the CAN commands to WPILib's VS Code. Re-run after a WPILib upgrade. |
 
 ## Layout
 
 ```
 setup.ps1          one-time setup (Windows entry point)
 run-bench.ps1      per-session launcher (Windows entry point)
-controller.ps1     controller handoff, self-elevating
+install-vscode.ps1 puts the CAN commands into WPILib's VS Code
+pad-bridge.ps1     reads an Xbox pad with XInput, streams it into WSL
+vscode-ext/        the VS Code extension those commands come from
 SETUP.md           full instructions for a new computer
 lib/
   Usb.ps1          shared helpers: usbipd JSON, elevation, the WSL keepalive
@@ -48,9 +50,11 @@ wsl/
   bench-up.sh      reinstalls modules, brings up the bus, reports what answered
   stage.sh         installs the Windows-built jar; refreshes Linux natives
   run-robot.sh     overlays hardware natives and launches the jar
+  padd.py          virtual gamepad: uinput device fed by pad-bridge.ps1
 prebuilt/<kernel>/ stripped kernel modules, so most machines skip the build
 reference/
-  BenchAuto.java   example @Autonomous that drives a mechanism on real hardware
+  BenchAuto.java   optional @Autonomous that MOVES a real arm - 3 V for 0.6 s
+                   on Enable. Nothing loads it; you copy it in. See SETUP.md.
 ```
 
 Inside WSL, `/opt/bench` holds:
@@ -71,8 +75,8 @@ run/       robot.jar, copied from your Windows build
    no native code at all, so it runs unchanged on either side — a Windows-built
    and a WSL-built jar are byte-for-byte identical, entry by entry.
 2. **A real CAN interface.** WSL's kernel has the SocketCAN stack but no
-   interface drivers and no joystick support, so `slcan`, `xpad` and `joydev`
-   are built against the running kernel — and reinstalled on every boot, because
+   interface drivers and no joystick support, so `slcan` and `joydev` are built
+   against the running kernel — and reinstalled on every boot, because
    WSL rebuilds `/lib/modules` as a fresh overlay each time. The interface is
    **named after whatever bus string your code already uses**, so your source is
    never rewritten and nobody needs to know a bus name.

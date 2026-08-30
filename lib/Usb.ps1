@@ -6,6 +6,20 @@
 # name containing a double space corrupts the state field) and its state strings
 # are localized on non-English Windows. The JSON is typed and locale-independent.
 
+function ToWslPath([string]$p) {
+  <#
+    C:\foo\bar -> /mnt/c/foo/bar. Works on any drive letter, not just C:.
+
+    Lives here because all three entry points need it - setup.ps1, run-bench.ps1
+    and bench-console.ps1 - and it was copy-pasted into the first two. A path
+    conversion that exists in three places is a path conversion that will
+    eventually differ in one of them, and every caller feeds the result into a
+    `bash -c` string, one of which runs as root.
+  #>
+  $drive = $p.Substring(0, 1).ToLower()
+  return '/mnt/' + $drive + ($p.Substring(2) -replace '\\', '/')
+}
+
 function Test-BenchPathUsable {
   <#
     Returns $null when the path can be handed to WSL safely, or a message saying
@@ -51,12 +65,21 @@ function Assert-BenchKeepalive {
     the session teardown, and the process can die before setsid detaches it.
   #>
   param([string]$Distro)
-  $probe = "pgrep -f '[c]anable-bench-keepalive' >/dev/null 2>&1 && echo yes"
+  # Anchored with ^, not the old '[c]...' character-class trick. That trick stops a
+  # pattern matching the literal text of ITSELF, which is not the problem in $start
+  # below: the same command string also carries the name UNBRACKETED, in
+  # `exec -a canable-bench-keepalive`, so the parent bash's own /proc cmdline
+  # contained the very thing being searched for. The readiness loop therefore
+  # matched its own parent, broke on the first iteration and waited for nothing.
+  # `^` anchors to the start of the whole cmdline - argv[0] for the keepalive,
+  # "bash" or "setsid" for any wrapper running this string - so no wrapper can
+  # match, whatever else the string happens to contain.
+  $probe = "pgrep -f '^canable-bench-keepalive ' >/dev/null 2>&1 && echo yes"
   if (@(wsl.exe -d $Distro -u root -- bash -c $probe) -contains 'yes') { return $true }
 
   $start = 'setsid bash -c ''exec -a canable-bench-keepalive sleep 86400'' </dev/null >/dev/null 2>&1 & ' +
-           'for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f ''[c]anable-bench-keepalive'' >/dev/null 2>&1 && break; sleep 0.2; done; ' +
-           'pgrep -f ''[c]anable-bench-keepalive'' >/dev/null 2>&1 && echo started'
+           'for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f ''^canable-bench-keepalive '' >/dev/null 2>&1 && break; sleep 0.2; done; ' +
+           'pgrep -f ''^canable-bench-keepalive '' >/dev/null 2>&1 && echo started'
   wsl.exe -d $Distro -u root -- bash -c $start | Out-Null
   return (@(wsl.exe -d $Distro -u root -- bash -c $probe) -contains 'yes')
 }
@@ -123,28 +146,47 @@ function Get-BenchUsbDevices {
   return $out
 }
 
+function Test-BenchDeviceInDistro {
+  <#
+    Is a USB device with this vid:pid actually on the distro's USB bus?
+
+    usbipd's "Attached" is derived from a stored ClientIPAddress, and that outlives
+    the client: unregister the distro, or let the VM shut down, and usbipd still
+    reports Attached for a machine that no longer exists. Trusting it meant
+    skipping the attach and only finding out two steps later that the device was
+    nowhere.
+
+    Reads sysfs rather than looking for /dev/ttyACM*, a gs_usb netdev or a js0
+    node, because all of those need modules that bench-up.sh has not loaded yet at
+    the point the callers ask. The USB device itself is visible as soon as usbip
+    attaches it, driver or not.
+
+    One grep, and deliberately no shell variables or $( ) anywhere: a loop reading
+    $d/idVendor arrives at bash with the inner substitutions emptied when it is
+    passed through `wsl.exe -- bash -c`, and fails as "cat: /idVendor: No such
+    file". The uevent file carries the same information on one line.
+
+    Lives here rather than in run-bench.ps1 because the controller path needs the
+    identical check: a pad usbipd calls Attached, to a distro that has since been
+    rebuilt, is the same stale state with the same silent ending.
+  #>
+  param([string]$VidPid, [string]$Distro)
+  $parts = $VidPid -split ':'
+  if ($parts.Count -ne 2) { return $false }
+  # uevent writes PRODUCT=<vid>/<pid>/<bcd> with LEADING ZEROS STRIPPED, so a pad
+  # at 045e:028e appears there as 45e/28e. Strip them or nothing ever matches.
+  $v = $parts[0] -replace '^0+', ''
+  $p = $parts[1] -replace '^0+', ''
+  $probe = "grep -qsF -- 'PRODUCT=$v/$p/' /sys/bus/usb/devices/*/uevent && echo yes"
+  return (@(wsl.exe -d $Distro -u root -- bash -c $probe) -contains 'yes')
+}
+
 function Get-BenchCanAdapter {
   # 16d0:117e = CANable slcan firmware, 1d50:606f = candleLight / gs_usb.
   return Get-BenchUsbDevices | Where-Object { $_.VidPid -match '^(16d0:117e|1d50:606f)$' } | Select-Object -First 1
 }
 
-function Get-BenchController([string]$VidPid = '') {
-  $all = Get-BenchUsbDevices
-  if ($VidPid) { return $all | Where-Object { $_.VidPid -eq $VidPid.ToLower() } | Select-Object -First 1 }
-
-  # Match on the DESCRIPTION, not on the vendor id.
-  #
-  # This used to also match any device whose VID began 045e / 046d / 054c - i.e.
-  # every Microsoft and Logitech mouse, keyboard, webcam and dongle. Whichever one
-  # usbipd happened to enumerate first won, and `controller.ps1 wsl` would then
-  # force-bind it: the fast path to handing your own mouse to Linux mid-session.
-  # A gamepad's description reliably contains one of these words; a mouse's does not.
-  $pads = @($all | Where-Object {
-    $_.Name -match 'Controller|Gamepad|Joystick|Xbox|DualSense|DualShock|Wireless Adapter'
-  })
-  # Explicitly exclude the obvious false positives that DO carry those words, e.g.
-  # "USB Composite Device" hubs are already out, but Xbox *adapters* for keyboards
-  # and the "Controller" in "USB Host Controller" are not.
-  $pads = @($pads | Where-Object { $_.Name -notmatch 'Host Controller|Hub|Mouse|Keyboard|Audio|Camera|Webcam|Storage' })
-  return $pads | Select-Object -First 1
-}
+# Get-BenchController lived here. It found a gamepad in `usbipd state` so that
+# controller.ps1 could force-bind it and hand it to WSL. Both are gone: the pad
+# stays on Windows now and only its state crosses, over TCP, so nothing here ever
+# needs to identify a controller as a USB device again.

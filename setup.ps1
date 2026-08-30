@@ -44,11 +44,6 @@ function Warn ($m) { Write-Host "   [warn] $m" -ForegroundColor Yellow }
 function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
 
-function ToWslPath([string]$p) {
-  # Works on any drive letter, not just C:.
-  $drive = $p.Substring(0, 1).ToLower()
-  return '/mnt/' + $drive + ($p.Substring(2) -replace '\\', '/')
-}
 
 if (-not $Project) { $Project = (Get-Location).Path }
 # -LiteralPath: a directory containing [ or ] is a wildcard to every path cmdlet.
@@ -177,10 +172,17 @@ if (-not $SkipUsbBind) {
     Warn "no CANable found. Plug it in, then run: usbipd bind --busid <n>  (as admin)"
   }
   Say ""
-  Say "Controller is optional and handled separately:"
-  Say "  $Bench\controller.ps1 wsl       give it to the sim"
-  Say "  $Bench\controller.ps1 windows   give it back to Windows"
+  Say "A controller is optional and needs no setup at all: it stays on Windows"
+  Say "and its state is streamed into the sim. Add -Controller when you run:"
+  Say "  $Bench\run-bench.ps1 -Controller"
 }
+
+# ------------------------------------------------------------- VS Code ------
+# Optional, and deliberately never fatal: the bench works perfectly from a
+# terminal, and a machine with no WPILib VS Code is a normal machine. This only
+# puts the same commands where a student is already looking. Invoked with & so
+# that an `exit` inside it ends that script rather than this one.
+& (Join-Path $Bench 'install-vscode.ps1')
 
 # ------------------------------------------------------------------ finish --
 # `wsl --shutdown` stops EVERY distro on the machine, not just this one - Docker

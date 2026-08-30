@@ -60,14 +60,17 @@ cp -f "$MODSTORE/slcan.ko"  "$KDST/drivers/net/can/slcan/"  2>/dev/null
 cp -f "$MODSTORE/vcan.ko"   "$KDST/drivers/net/can/"        2>/dev/null
 cp -f "$MODSTORE/vxcan.ko"  "$KDST/drivers/net/can/"        2>/dev/null
 cp -f "$MODSTORE/gs_usb.ko" "$KDST/drivers/net/can/usb/"    2>/dev/null
-cp -f "$MODSTORE/xpad.ko"   "$KDST/drivers/input/joystick/" 2>/dev/null
 cp -f "$MODSTORE/joydev.ko" "$KDST/drivers/input/"          2>/dev/null
 depmod -a
-for m in can can_raw slcan evdev joydev hid usbhid xpad cdc_acm; do
+# No xpad any more. It existed to drive a PHYSICAL pad forwarded over usbipd,
+# and the pad no longer crosses the USB boundary at all - Windows reads it and
+# streams the state to padd.py, which replays it through uinput. joydev stays:
+# it is what turns that uinput device into the /dev/input/js0 the sim reads.
+for m in can can_raw slcan evdev joydev hid usbhid cdc_acm; do
   modprobe "$m" 2>/dev/null
 done
 modprobe slcan 2>/dev/null || die "slcan will not load - module/kernel mismatch"
-ok "loaded (can, slcan, xpad, joydev, usbhid, cdc_acm)"
+ok "loaded (can, slcan, joydev, usbhid, cdc_acm)"
 
 # ---------------------------------------------------------------- adapter ---
 step "CAN adapter"
@@ -159,7 +162,96 @@ else
     timeout 1 candump "$IFNAME" 2>/dev/null | awk '{print "     " $2}' | sort -u | head -8
   fi
 fi
-printf 'frames=%s\ndevices=%s\n' "$COUNT" "$DEVICES" > "$REPORT" 2>/dev/null
+# One line per field, identity FIRST: which bus this is about and which bring-up
+# wrote it, before anything it counted. A report that cannot name its own bus is
+# a number with no subject, and the reader then has to take the harness's word
+# for what it means - which is the one thing every other gate here refuses to do.
+# BENCH_RUN_ID comes from run-bench.ps1, one fresh value per invocation;
+# ${BENCH_RUN_ID:-} because this script runs under set -u and can also be run by
+# hand, where there is no session to name.
+#
+# The trailing space `tr` leaves on DEVICES is stripped here rather than left for
+# the reader to .Trim() off. The reader still trims - it has a possible \r to
+# worry about, coming back through wsl.exe - but what this file emits should be
+# the value, not the value plus punctuation from how it was built.
+#
+# NOT `2>/dev/null` any more, and no longer allowed to fail. This file is the
+# only evidence anywhere that a device answered on the wire: if it cannot be
+# written, nothing downstream can tell a silent bus from an unrecorded one, and
+# this script would otherwise carry on and print "bench is up" over it. Let the
+# shell's own "No space left on device" through, and stop.
+printf 'bus=%s\nrun=%s\nframes=%s\ndevices=%s\n' \
+  "$IFNAME" "${BENCH_RUN_ID:-}" "$COUNT" "${DEVICES% }" > "$REPORT" \
+  || die "could not write the bus report to $REPORT.
+          Nothing after this point can tell whether a device answered on $IFNAME,
+          so this bench must not be reported as up. Usually the WSL disk is full:
+          wsl -d Ubuntu-24.04 -- df -h /"
+# Then check that the one line run-bench.ps1 actually parses is in the shape it
+# parses. Deliberately NOT a read-back proving the bytes reached the platter - it
+# could not be: this grep is served from the same page cache the printf just
+# filled, so a filesystem that only fails on flush is precisely the failure it
+# would miss, and a check whose comment promises more than it delivers is worse
+# than no check. What it does catch is a malformed COUNT. `wc -l` padding its
+# output sails through the arithmetic test above, writes "frames= 350", and then
+# misses the reader's ^frames=(\d+) - at which point the smoke test says the bus
+# report could not be READ and sends somebody hunting for a missing file that is
+# sitting right here. One grep settles it while the file is still in front of us.
+grep -qE '^frames=[0-9]+$' "$REPORT" \
+  || die "the bus report at $REPORT has no line reading frames=<digits>, which is
+          the one line run-bench.ps1 parses. The file is there but nothing can
+          read it, so this bench must not be reported as up. cat -A shows the
+          padding or stray carriage return that did it:
+          wsl -d Ubuntu-24.04 -- cat -A $REPORT"
+
+# ------------------------------------------------------------- virtual pad ---
+# The gamepad no longer crosses the USB boundary at all. Windows reads it with
+# XInput and streams the state to padd.py, which replays it into a uinput device
+# here. That removes both UAC prompts, the unplug/replug dance and the xpad
+# module - and it closes the enumeration race, because the pad can be made to
+# exist BEFORE the sim starts rather than having to appear during it.
+#
+# Kill any previous daemon first, exactly as slcand is handled above: a stale
+# padd from a killed session still holds /dev/uinput and port 9877, and the
+# symptom would be a pad that never moves with nothing saying why. The bracketed
+# pattern is not decoration - a bare `pkill -f padd.py` can match its own wrapper.
+pkill -f '[p]add.py' 2>/dev/null
+modprobe uinput 2>/dev/null
+if [ -e /dev/uinput ]; then
+  # It arrives root-owned 0600. The bench user is already in the `input` group
+  # (setup.sh puts it there), so granting the group is enough and nothing has to
+  # run a network-listening daemon as root just to open a device node.
+  chgrp input /dev/uinput 2>/dev/null
+  chmod 660 /dev/uinput 2>/dev/null
+fi
+
+if [ "${BENCH_PAD:-0}" = "1" ]; then
+  step "virtual gamepad"
+  if [ ! -e /dev/uinput ]; then
+    warn "no /dev/uinput - the uinput module did not load, so there is no pad."
+    warn "the bench will still run, but joystick bindings will do nothing."
+  else
+    PAD_USER="$(cat "$BENCH/BENCH_USER" 2>/dev/null || echo frc)"
+    rm -f "$BENCH/padd.log"
+    su -s /bin/bash -c "setsid python3 $BENCH/padd.py --verbose </dev/null >$BENCH/padd.log 2>&1 &" "$PAD_USER"
+    # Wait for the NODE, not for a fixed number of milliseconds. The sim
+    # enumerates joysticks once, at startup, so "probably ready by now" is the
+    # one thing this cannot afford to be.
+    PAD_OK=0
+    for _ in $(seq 30); do
+      for j in /dev/input/js*; do
+        [ -e "$j" ] && PAD_OK=1
+      done
+      [ "$PAD_OK" = "1" ] && break
+      sleep 0.1
+    done
+    if [ "$PAD_OK" = "1" ]; then
+      ok "virtual pad up, waiting for Windows on 127.0.0.1:9877"
+    else
+      warn "padd.py created no joystick node - see $BENCH/padd.log"
+      warn "the bench will still run, but joystick bindings will do nothing."
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------- joystick ---
 step "input devices"
@@ -177,8 +269,8 @@ if [ "$JS_PRESENT" = "1" ]; then
     [ -e "$d/device/name" ] && info "$(basename "$d"): $(cat "$d/device/name")"
   done
 else
-  info "no gamepad attached (optional)"
-  info "to attach one:  controller.ps1 wsl"
+  info "no gamepad (optional)"
+  info "to use one:  run-bench.ps1 -Controller"
 fi
 
 echo ""

@@ -21,13 +21,22 @@
 
     C:\path\to\canable-bench\run-bench.ps1 -Project C:\path\to\YourRobotProject
 
-    -Controller        also hand the gamepad to the sim
+    -Controller        stream an Xbox pad into the sim (it stays on Windows)
     -SmokeTest         verify the rig, no GUI, no motion
-    -NoGui             console only
+    -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
     -BusName <name>    force an interface name
     -AllowBusMismatch  run despite a bus-name mismatch
     -RefreshNatives    re-extract the Linux natives
+
+  -NoGui is not "the same run, without a window". Enable and OpMode selection
+  live in the Simulation GUI and nowhere else, and the DriverStation socket
+  extension in this WPILib alpha binds no port at all, so nothing on either side
+  of the boundary can enable a -NoGui run: it stays disabled start to finish.
+  It opens the real bus, serves Tuner X and NetworkTables and streams telemetry,
+  but Phoenix gates motor output on the enable state, so it reads and reports and
+  drives nothing. Right for Tuner X work, for reading a device, and on a machine
+  whose GUI will not open; wrong if you intend to move something.
 
   Ctrl-C stops the robot. Tuner X connects to 127.0.0.1 while it runs.
   Run setup.ps1 once first.
@@ -42,6 +51,12 @@ param(
   [string]$BusName  = 'auto',
   [switch]$Controller,
   [switch]$SmokeTest,
+  # No Simulation GUI - and so no Enable either: the HAL control word is written
+  # by libhalsim_gui and by nothing else, and halsim_ds_socket is a stub in this
+  # alpha that binds no socket. Phoenix gates motor output on that enable state,
+  # so a -NoGui run reads and reports and drives nothing - which is exactly what
+  # you want for Tuner X, for telemetry, and on a machine with no working GUI.
+  # The smoke test does not read this switch; it sets NOGUI=1 itself.
   [switch]$NoGui,
   # Skip the Windows Gradle build and launch the jar already in build\libs.
   [switch]$SkipBuild,
@@ -59,11 +74,6 @@ function Ok   ($m) { Write-Host "   [ok]   $m" -ForegroundColor Green }
 function Warn ($m) { Write-Host "   [warn] $m" -ForegroundColor Yellow }
 function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
-function ToWslPath([string]$p) {
-  # Works on any drive letter, not just C:.
-  $drive = $p.Substring(0, 1).ToLower()
-  return '/mnt/' + $drive + ($p.Substring(2) -replace '\\', '/')
-}
 
 . (Join-Path $Bench 'lib\Usb.ps1')
 
@@ -103,9 +113,12 @@ function Get-ProjectBusStrings([string]$repo) {
   #>
   $empty = @{ All = @(); Usable = @() }
   $src = Join-Path $repo 'src'
-  if (-not (Test-Path $src)) { return $empty }
+  # -LiteralPath here too: a project directory containing [ or ] is a WILDCARD to
+  # every PowerShell path cmdlet, and the loose form would find no .java files at
+  # all - so the harness would report that the student's source declares no CAN bus.
+  if (-not (Test-Path -LiteralPath $src)) { return $empty }
   $hits = @()
-  foreach ($f in Get-ChildItem -Path $src -Recurse -Filter *.java -ErrorAction SilentlyContinue) {
+  foreach ($f in Get-ChildItem -LiteralPath $src -Recurse -Filter *.java -ErrorAction SilentlyContinue) {
     $text = Get-Content $f.FullName -Raw -ErrorAction SilentlyContinue
     # Get-Content -Raw on a 0-byte file yields AutomationNull, which does NOT
     # coerce to "" in .NET method binding - [regex]::Matches would throw
@@ -117,7 +130,16 @@ function Get-ProjectBusStrings([string]$repo) {
     }
   }
   if ($hits.Count -eq 0) { return $empty }
-  $groups = @($hits | Group-Object | Sort-Object Count -Descending)
+  # -CaseSensitive. Everything downstream compares these case-sensitively - the
+  # -cnotcontains gate below, and -ceq/-cne against the bus report - because Linux
+  # interface names ARE case-sensitive. Group-Object folds case by DEFAULT, so a
+  # project with CANBus("CANivore") in one file and CANBus("canivore") in another
+  # collapsed into ONE group: the multi-bus refusal below never fired, one spelling
+  # was erased from the list entirely, and every device declared on the losing
+  # spelling sat on an interface that does not exist - while the smoke test counted
+  # frames on the one that did and printed PASS. That is exactly the failure the
+  # refusal below says it exists to prevent.
+  $groups = @($hits | Group-Object -CaseSensitive | Sort-Object Count -Descending)
   # Whitelist rather than blacklist. This value is interpolated into a root
   # `bash -c` later, so restricting it to characters that are legal in a Linux
   # interface name ALSO makes that quoting safe by construction - a bus string
@@ -151,36 +173,7 @@ Head "CAN adapter"
 $can = Get-BenchCanAdapter
 if (-not $can) { Fail "no CANable found. Is it plugged in? (usbipd state)" }
 
-function Test-AdapterInDistro([string]$VidPid) {
-  <#
-    Is the adapter actually on the distro's USB bus?
-
-    usbipd's "Attached" is derived from a stored ClientIPAddress, and that outlives
-    the client: unregister the distro, or let the VM shut down, and usbipd still
-    reports Attached for a machine that no longer exists. Trusting it meant
-    skipping the attach and only finding out two steps later, from bench-up.sh,
-    that the adapter was nowhere.
-
-    Reads sysfs rather than looking for /dev/ttyACM* or a gs_usb netdev, because
-    both of those need modules that bench-up.sh has not loaded yet at this point.
-    The USB device itself is visible as soon as usbip attaches it, driver or not.
-
-    One grep, and deliberately no shell variables or $( ) anywhere: a loop reading
-    $d/idVendor arrives at bash with the inner substitutions emptied when it is
-    passed through `wsl.exe -- bash -c`, and fails as "cat: /idVendor: No such
-    file". The uevent file carries the same information on one line.
-  #>
-  $parts = $VidPid -split ':'
-  if ($parts.Count -ne 2) { return $false }
-  # uevent writes PRODUCT=<vid>/<pid>/<bcd> with LEADING ZEROS STRIPPED, so a pad
-  # at 045e:028e appears there as 45e/28e. Strip them or nothing ever matches.
-  $v = $parts[0] -replace '^0+', ''
-  $p = $parts[1] -replace '^0+', ''
-  $probe = "grep -qsF -- 'PRODUCT=$v/$p/' /sys/bus/usb/devices/*/uevent && echo yes"
-  return (@(wsl.exe -d $Distro -u root -- bash -c $probe) -contains 'yes')
-}
-
-if ($can.State -eq 'Attached' -and (Test-AdapterInDistro $can.VidPid)) {
+if ($can.State -eq 'Attached' -and (Test-BenchDeviceInDistro $can.VidPid $Distro)) {
   Ok "already attached ($($can.VidPid))"
 } else {
   if ($can.State -eq 'Attached') {
@@ -217,23 +210,9 @@ if ($can.State -eq 'Attached' -and (Test-AdapterInDistro $can.VidPid)) {
 }
 
 # ------------------------------------------------------------- controller ---
-if ($Controller) {
-  Head "controller"
-  # -Distro, or the handoff probes whichever distro happens to be the default.
-  #
-  # $LASTEXITCODE is NOT a reliable result for `& somescript.ps1`: it is only set
-  # when the script exits via `exit N`, and otherwise still holds whatever the last
-  # NATIVE command set - anywhere, including inside that script. controller.ps1
-  # falls off the end on success, so a successful handoff was being reported as a
-  # failure whenever the last usbipd call inside it had a non-zero code. Clear it
-  # first and treat "unchanged" as success.
-  $global:LASTEXITCODE = 0
-  & (Join-Path $Bench 'controller.ps1') wsl -Distro $Distro
-  if ($LASTEXITCODE -ne 0) {
-    Warn "controller was not attached - continuing without it"
-    Warn "the sim will run, but joystick bindings will do nothing"
-  }
-}
+# The controller is handled after the bring-up, not here: bench-up.sh is what
+# creates the virtual pad, so there is nothing to connect a bridge to yet.
+$bridge = $null
 
 # --------------------------------------------------------------- bus name ---
 # Decided here, on the Windows side, against the source you are actually editing.
@@ -318,8 +297,63 @@ $repoWsl      = ToWslPath $Project
 # Delete any copy left over from an older checkout: it still runs, and it would
 # quietly resurrect the hidden source tree this design exists to remove.
 $force = '0'; if ($RefreshNatives) { $force = '1' }
-wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh && chmod +x /opt/bench/*.sh && /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
+# One fresh token per invocation, handed to bench-up.sh and required to match when
+# the bus report is read back further down. It answers "is this report from THIS
+# bring-up" exactly - which is what a timestamp would have answered only fuzzily.
+# Comparing a WSL-written clock against a Windows one needs a freshness window,
+# and any window is either too tight for a slow machine or wide enough to accept
+# last session's report anyway; worse, the two clocks genuinely disagree across a
+# sleep/resume. A GUID is 32 hex characters, so unlike anything derived from a
+# path there is nothing in it that could escape the quotes it lands inside.
+$RunId = [guid]::NewGuid().ToString('N')
+# *.py as well as *.sh now: padd.py is the virtual gamepad daemon and lives
+# alongside the shell scripts. Copying only *.sh meant it never arrived, and the
+# failure would have been a pad that silently never appeared.
+$padFlag = '0'; if ($Controller) { $padFlag = '1' }
+wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PAD=$padFlag /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
 if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
+
+# ------------------------------------------------------- controller bridge --
+# Here, and not earlier, because bench-up.sh has just created the virtual pad:
+# padd.py must be listening before anything connects to it, and the joystick node
+# must exist before the sim enumerates - which it does once, at startup.
+#
+# The pad never leaves Windows now. Windows reads it with XInput and streams the
+# state in; there is no usbipd bind, no admin prompt, no unplug/replug, and Steam
+# and the Xbox app keep working while the bench runs.
+if ($Controller) {
+  Head "controller"
+  if ($NoGui -or $SmokeTest) {
+    # libhalsim_gui is the only extension that enumerates a joystick and pumps its
+    # state into the HAL, and run-robot.sh drops it from HALSIM_EXTENSIONS whenever
+    # NOGUI=1. In these two modes the pad is not merely ignored - nothing ever
+    # reads it - so starting a bridge would burn a process to feed nobody. Note
+    # this is NOT about enable state: joystick reads work fine on a disabled
+    # robot; it is the GUI that is missing.
+    Warn "no Simulation GUI in this mode, so nothing would read the gamepad"
+    Say  "skipping the controller bridge"
+  } else {
+    # Start-Process -ArgumentList adds NO quoting, so the argument line is built
+    # here as ONE string with the script path explicitly quoted. A bench directory
+    # containing a space would otherwise arrive as two arguments, and powershell
+    # would report a script it cannot find - naming half a path.
+    $bridgeScript = Join-Path $Bench 'pad-bridge.ps1'
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $bridgeScript + '"'
+    $bridge = $null
+    try {
+      $bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -PassThru -WindowStyle Minimized
+    } catch {
+      $bridge = $null
+    }
+    if ($bridge) {
+      Ok "controller bridge started (pid $($bridge.Id)) - the pad stays on Windows"
+      Say "its window is minimised; it re-centres the pad when it stops"
+    } else {
+      Warn "could not start the controller bridge - continuing without it"
+      Warn "the sim will run, but joystick bindings will do nothing"
+    }
+  }
+}
 
 # ------------------------------------------------------------------ build ---
 # On WINDOWS, with the student's own Gradle and their own cache - the same build
@@ -351,7 +385,7 @@ if (-not $SkipBuild) {
 # More than one means a leftover from a renamed folder is sitting next to the
 # real one - and picking the wrong one runs code nobody can see.
 $libs = Join-Path $Project 'build\libs'
-$jars = @(Get-ChildItem -Path $libs -Filter '*-all.jar' -ErrorAction SilentlyContinue)
+$jars = @(Get-ChildItem -LiteralPath $libs -Filter '*-all.jar' -ErrorAction SilentlyContinue)
 if ($jars.Count -eq 0) {
   Fail "no shadow jar in build\libs.`n          Build it with:  .\gradlew.bat shadowJar"
 }
@@ -375,18 +409,77 @@ if ($SmokeTest) {
   # root-owned libraries behind and "verify the rig" would break the rig.
   # rm first: without it a failed redirect would leave the PREVIOUS run's log
   # in place and a stale pass could be reported as this run's result.
-  # How long the program stayed up is measured HERE, on the stopwatch, rather than
-  # inferred from `timeout`'s exit status. That status turned out not to mean what
-  # it looks like it means: a run that plainly lasted 24 of its 25 seconds still
-  # reported 0 rather than 124, so gating on 124 failed a perfectly healthy rig.
-  # Wall-clock duration answers the only question being asked - did it stay up? -
-  # and needs no $? plumbing through two layers of quoting to get back here.
+  #
+  # How long the ROBOT stayed up is measured, never inferred from `timeout`'s exit
+  # status. That status does not mean here what it looks like it means: a run that
+  # plainly lasted 24 of its 25 seconds still reported 0 rather than 124, so gating
+  # on 124 failed a perfectly healthy rig.
+  #
+  # The window is handed to run-robot.sh as BENCH_RUN_SECONDS and applied over
+  # there, around java alone. Wrapping this whole script in `timeout` instead -
+  # which is what a stopwatch on this side was really timing - spent the window on
+  # run-robot.sh's ~250 MB of native staging as well as on the robot, so the gate
+  # was weakest exactly where the machine was slowest; and a robot squeezed out of
+  # the seconds that were left was then reported one gate below as "Phoenix
+  # reported 'sim'", which is a lie about natives that were fine.
+  #
+  # 25 s is deliberately the number that was already here. Around java alone it is
+  # a strict superset of every robot budget this bench has ever run on - today the
+  # robot gets 25 s minus staging - so nothing that passes now can start failing
+  # because the budget shrank. Nobody has yet measured how long this robot really
+  # takes to reach the bus; the "robot stayed up" line below is what will show the
+  # headroom, and lowering this is a separate change with a measurement behind it.
   $window = 25
-  $runCmd = ('rm -f {0}; NOGUI=1 BENCH_CWD=''{1}'' timeout {2} /opt/bench/run-robot.sh > {0} 2>&1; true' -f $log, $repoWsl, $window)
+  # The backstop bounds the WHOLE far-side call - staging AND the window now inside
+  # it - so it is written as the window plus an allowance for staging rather than as
+  # a flat number that would silently squeeze staging every time the window grew. It
+  # exists to stop a wedged staging step (a full disk, a cp that never returns)
+  # hanging the session. It is not the liveness window and must never become one.
+  $stagingAllowance = 90
+  $backstop = $window + $stagingAllowance
+  # One name for the stamp file. It is written on the Linux side and read back here
+  # at two more sites, and gluing ".end" on at each of the three would be three
+  # chances for them to disagree.
+  $endStamp = "$log.end"
+  # Both stamps come off /proc/uptime, which is CLOCK_MONOTONIC. `date +%s` was
+  # wrong for this: WSL2 resyncs CLOCK_REALTIME against the host mid-run and it
+  # steps backwards, so a 40 s robot run measured 35 s and a 25 s one measured 22,
+  # putting a healthy rig within a second of being failed for dying early.
+  # Written literally, with no $( ) anywhere in this string: command substitutions
+  # arrive emptied when a string is passed through `wsl.exe -- bash -c`, which
+  # would leave the stamp file empty and the run unverifiable.
+  $runCmd = ('rm -f {0} {1}; NOGUI=1 BENCH_RUN_SECONDS={2} BENCH_CWD=''{3}'' timeout {4} /opt/bench/run-robot.sh > {0} 2>&1; cut -d'' '' -f1 /proc/uptime > {1}; true' -f $log, $endStamp, $window, $repoWsl, $backstop)
+  # The stopwatch stays, and it is no longer the gate: it is the only reading in
+  # this measurement taken OUTSIDE the distro. Both stamps come out of files the run
+  # itself was supposed to write, and if the far side never executed - the VM
+  # terminating under it is the same class of failure the keepalive and
+  # Test-BenchDeviceInDistro exist for - those files still hold the LAST session's
+  # numbers, which would certify a pass for a run that never happened. Nothing
+  # inside the distro can notice that. This can.
   $sw = [Diagnostics.Stopwatch]::StartNew()
   wsl.exe -d $Distro -- bash -c $runCmd
+  # Read before anything else can touch it. The far side ends in `; true`, so the
+  # body always reports success and a non-zero code here cannot have come from the
+  # robot - it means the call itself never ran.
+  $runRc = $LASTEXITCODE
   $sw.Stop()
-  $lived = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  $wall = $sw.Elapsed.TotalSeconds
+  if ($runRc -ne 0) {
+    Fail "FAIL - the smoke run could not be started in '$Distro' (wsl exit $runRc).
+          Nothing ran, so nothing was measured, and the log below is the PREVIOUS
+          run's. Check:  wsl -l -v"
+  }
+  # Read both stamps back the same way the bus report is read: a foreach over the
+  # lines with a regex, never a cast, because wsl.exe can prepend notices of its own
+  # to stdout and a raw cast exception here would replace the whole verdict.
+  $launched = $null
+  foreach ($line in @(wsl.exe -d $Distro -- bash -c "grep -m1 'robot launch at' $log 2>/dev/null")) {
+    if ($line -match 'robot launch at (\d+(?:\.\d+)?)') { $launched = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+  }
+  $ended = $null
+  foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat $endStamp 2>/dev/null")) {
+    if ($line -match '^\s*(\d+(?:\.\d+)?)\s*$') { $ended = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+  }
   # 'Could not transmit CAN Frame' is Phoenix's own verdict that the wire is dead:
   # a CAN transmitter needs at least one other node to ACK, so it appears exactly
   # when nothing else is powered on the bus. Shown, not gated on - the pass/fail
@@ -409,16 +502,99 @@ if ($SmokeTest) {
   # and run-robot.sh's own [FAIL] line is already in the log above saying why. The
   # failure this catches is a robot that prints "CANbus Connected" and then dies,
   # which otherwise satisfies every pattern below and reads as a clean pass.
-  # The margin is generous on purpose - the real failure mode is dying in the first
-  # second or two, not finishing a whisker early.
-  if ($lived -lt ($window - 6)) {
-    Fail "FAIL - the robot program only stayed up $lived s of its ${window}s window.
+  #
+  # A missing stamp is a FAILURE, never a shrug. No launch stamp means run-robot.sh
+  # stopped before java ever started - stale natives, a half-swapped overlay, no
+  # JDK. That case used to fall through to the sim gate below and be reported as
+  # "Phoenix reported 'sim'", which sent the reader off to look at natives that
+  # were never the problem.
+  if ($null -eq $launched) {
+    Fail "FAIL - the robot program never started, so there is nothing to say about
+          whether it stayed up. run-robot.sh stopped before the launch; the [FAIL]
+          line above says why. If there is none, staging did not finish inside its
+          ${backstop}s backstop.
+          Full log: wsl -d $Distro -- cat $log"
+  }
+  if ($null -eq $ended) {
+    Fail "FAIL - the smoke run left no end stamp, so nothing here can measure how
+          long the robot lived. An unverified bench must not report a pass.
+          Full log: wsl -d $Distro -- cat $log"
+  }
+  # Uptime readings, so [double] rather than [int64], and parsed with
+  # InvariantCulture: [double]::Parse on "1234.56" under a locale whose decimal
+  # separator is a comma returns 123456, and a hundred-thousand-second robot run
+  # would trip the sanity bound below on a machine that is working perfectly.
+  $lived = $ended - $launched
+  $livedShown = [math]::Round($lived, 1)
+  $wallShown = [math]::Round($wall, 1)
+  # Monotonic time cannot run backwards while the VM is up, so a negative figure
+  # is not a short run - it means /proc/uptime restarted at zero underneath the
+  # measurement, i.e. the distro rebooted mid-run. Nothing measured this run, so
+  # nothing may certify it.
+  if ($lived -lt 0) {
+    Fail "FAIL - the robot's start and end stamps are $livedShown s apart, which cannot
+          happen on a monotonic clock. The distro restarted during the run, so
+          nothing here measured it. Run it again.
+          Full log: wsl -d $Distro -- cat $log"
+  }
+  # Both stamps come out of the distro, out of files this run was supposed to have
+  # written. They can be perfectly self-consistent and still describe a different
+  # run - the previous session's, if the launch never executed - or a real run
+  # measured across a clock that jumped, which WSL2's does over a host sleep. One
+  # bound catches both: the robot cannot have lived longer than the call that
+  # contained it, and the length of that call is the one number here that was
+  # measured outside the distro.
+  if ($lived -gt ($wall + 2)) {
+    Fail "FAIL - the stamps say the robot ran $livedShown s inside a call that lasted
+          $wallShown s, which cannot have happened. Either the launch never ran and
+          the previous run's log was read instead, or the distro's clock moved
+          underneath the measurement. Nothing here measured this run, so it must
+          not be called a pass. Run it again.
+          Full log: wsl -d $Distro -- cat $log"
+  }
+  # Three seconds of margin, and it can afford to be that tight now: both stamps are
+  # taken either side of java's life on one clock, so the only error left is the one
+  # second of granularity in the uptime stamps. The old six seconds was not about
+  # the robot, it was slack for a Windows stopwatch timing an interval that also
+  # contained the staging.
+  if ($lived -lt ($window - 3)) {
+    # Which failure this is depends on what killed the robot. If the whole call ran
+    # into its own backstop, the robot was cut off by THAT and blaming it would
+    # point the reader at a crash that never happened. Asked only here, a couple of
+    # seconds of slop in the test costs nothing: it chooses between two messages on
+    # a run that is failing either way, and can never fail a healthy one.
+    if ($wall -ge ($backstop - 2)) {
+      Fail "FAIL - the smoke run hit its ${backstop}s backstop after $wallShown s, so
+          the robot was cut off partway through its ${window}s rather than given it.
+          Staging did not finish inside the ${stagingAllowance}s it is allowed. That
+          is a slow or wedged machine, not a broken robot: look for a full disk or a
+          stalled copy, and if the machine is simply this slow, give staging a bigger
+          allowance in run-bench.ps1.
+          Full log: wsl -d $Distro -- cat $log"
+    }
+    Fail "FAIL - the robot program only stayed up $livedShown s of its ${window}s window.
           It started and then quit. Any [FAIL] line above says why; if there is
           none, the full log has the stack trace.
           Full log: wsl -d $Distro -- cat $log"
   }
-  if ([int]$real -eq 0 -or [int]$sim -gt 0) {
-    Fail "FAIL - Phoenix reported 'sim' or never connected. Hardware natives did not take effect.
+  Say "robot stayed up $livedShown s of its ${window}s window"
+
+  # Split in two, because these are two different faults with two different fixes
+  # and merging them printed the wrong one for the commoner case. 'sim' means the
+  # hardware overlay did not take. Neither line at all means the robot ran its whole
+  # window and never got as far as opening a bus - a real stop, but not a natives
+  # problem, and the message must not send anyone there.
+  if ([int]$sim -gt 0) {
+    Fail "FAIL - Phoenix reported 'sim'. The hardware natives did not take effect.
+          Full log: wsl -d $Distro -- cat $log"
+  }
+  if ([int]$real -eq 0) {
+    Fail "FAIL - the robot stayed up for its whole ${window}s window but never printed
+          'CANbus Connected: $BusName'. It never reached the bus at all, so nothing
+          here can call this real hardware.
+          Look for an exception in the full log. If the log simply stops partway
+          through startup, this machine needs a window longer than ${window}s -
+          that value now bounds the ROBOT only, so raising it costs nothing else.
           Full log: wsl -d $Distro -- cat $log"
   }
 
@@ -428,14 +604,47 @@ if ($SmokeTest) {
   # count bench-up.sh recorded and refuse to call that a pass.
   $frames = $null
   $devices = ''
+  $reportBus = ''
+  $reportRun = ''
+  # .Trim() on every text field now, not only on devices=. These lines come back
+  # through wsl.exe, and a stray CR on the end of "canivore" would make the
+  # case-sensitive comparison below fail on a perfectly healthy bench. A gate that
+  # stops a good rig is worse than the failure it was added to catch.
   foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat /opt/bench/bus-report 2>/dev/null")) {
-    if ($line -match '^frames=(\d+)')  { $frames  = [int]$Matches[1] }
-    if ($line -match '^devices=(.*)$') { $devices = $Matches[1].Trim() }
+    if ($line -match '^frames=(\d+)')  { $frames    = [int]$Matches[1] }
+    if ($line -match '^devices=(.*)$') { $devices   = $Matches[1].Trim() }
+    if ($line -match '^bus=(.*)$')     { $reportBus = $Matches[1].Trim() }
+    if ($line -match '^run=(.*)$')     { $reportRun = $Matches[1].Trim() }
   }
   if ($null -eq $frames) {
     Fail "FAIL - could not read the bus report from bench-up.sh.
           The natives are fine, but nothing here can tell you whether a device
           answered, and an unverified bench must not report a pass."
+  }
+  # The report has to say for itself which bus it is about. Until it did, the PASS
+  # line below asserted a bus name that came from OUR side of the boundary and was
+  # never confirmed by the side that actually counted the frames.
+  # -cne, not -ne: PowerShell compares case-INsensitively by default and Linux
+  # interface names are case-sensitive, so "CANivore" and "canivore" are two
+  # different interfaces and at most one of them has hardware on it.
+  # No tolerance for a missing bus= line, and none is needed: the same root command
+  # that runs bench-up.sh copies it into /opt/bench first, so the writer and this
+  # reader always ship together and an absent field is a real disagreement.
+  if ($reportBus -cne $BusName) {
+    Fail "FAIL - the bus report is about '$reportBus', not '$BusName'.
+          The bring-up and this check have gone out of step, so the frame count
+          describes an interface this session is not launching on, and an
+          unverified bench must not report a pass."
+  }
+  # And which bring-up wrote it. bench-up.sh deletes the report before writing it,
+  # so today a leftover cannot be read at all - this is what keeps that true the
+  # day a flag skips the bring-up the way -SkipBuild already skips the build. A
+  # report from an earlier session names the same bus and is otherwise identical,
+  # so nothing else here could tell the two apart.
+  if ($reportRun -cne $RunId) {
+    Fail "FAIL - the bus report was written by a different run of bench-up.sh.
+          Its frame count says nothing about the bus this session just brought up,
+          and an unverified bench must not report a pass."
   }
   if ($frames -eq 0) {
     Fail "FAIL - nothing is talking on $BusName (0 frames in 2 s).
@@ -463,17 +672,90 @@ Head "launching robot on real hardware"
 # output. Not fatal here (you may well want the GUI on a bench with nothing wired
 # up yet), but it has to be the last thing you read before the window opens.
 $launchFrames = $null
+$launchBus = ''
+$launchRun = ''
 foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat /opt/bench/bus-report 2>/dev/null")) {
   if ($line -match '^frames=(\d+)') { $launchFrames = [int]$Matches[1] }
+  if ($line -match '^bus=(.*)$')    { $launchBus    = $Matches[1].Trim() }
+  if ($line -match '^run=(.*)$')    { $launchRun    = $Matches[1].Trim() }
 }
-if ($launchFrames -eq 0) {
+# Three outcomes here, not two - and the third one used to be SILENT. With no
+# report at all $launchFrames stays $null, and in PowerShell `$null -eq 0` is
+# FALSE, so a missing report skipped this warning entirely: the GUI opened, Enable
+# worked, and nothing anywhere had checked the wire. A report about another bus or
+# another bring-up means exactly the same thing - we did not check. Still not
+# fatal, because you may well want the GUI on a bench with nothing wired up yet,
+# but "we could not check" has to read differently from "we checked and it is fine".
+# -ceq, not -eq: Linux interface names are case-sensitive, PowerShell's default
+# comparison is not.
+$reportIsOurs = ($null -ne $launchFrames) -and ($launchBus -ceq $BusName) -and ($launchRun -ceq $RunId)
+# Every line below has to know about -NoGui as well as about the wire. These are
+# printed BEFORE the launch banner and are therefore the ones actually read, so
+# promising a GUI and a working Enable to somebody who asked for neither would be
+# the same lie the -NoGui branch further down exists to stop telling.
+if (-not $reportIsOurs) {
+  Write-Host ""
+  Warn "COULD NOT CONFIRM ANYTHING IS TALKING ON $BusName."
+  Warn "bench-up.sh's bus report is missing, or describes another bring-up."
+  if ($NoGui) {
+    Warn "The robot will start, but nothing has verified the wire this session."
+  } else {
+    Warn "The GUI will open, but nothing has verified the wire this session."
+  }
+  Write-Host ""
+} elseif ($launchFrames -eq 0) {
   Write-Host ""
   Warn "NOTHING IS TALKING ON $BusName - no device answered in 2 s."
-  Warn "The GUI will open and Enable will work, but no motor will move."
+  # Kept about the wire: under -NoGui two separate things stop a motor moving,
+  # and this block is the one reporting on the bus. The enable half is said once,
+  # at the launch banner, rather than twice in different words.
+  if ($NoGui) {
+    Warn "The robot will start and open the bus, but nothing is there to answer."
+  } else {
+    Warn "The GUI will open and Enable will work, but no motor will move."
+  }
   Warn "Check the device's 12 V and its status LED before you blame your code."
   Write-Host ""
 }
-$nogui = '0'; if ($NoGui) { $nogui = '1' }
-Say "OpMode + Enable are in the Simulation GUI window"
+# $noguiFlag, NOT $nogui. PowerShell variable names are case-INSENSITIVE, so
+# `$nogui` and the `[switch]$NoGui` parameter are the same variable - and
+# assigning the string '0' to a switch-typed parameter is a terminating
+# ArgumentTransformationMetadataException:
+#   Cannot convert value "System.String" to type "SwitchParameter".
+# It aborted every normal launch at exactly this line, while -SmokeTest sailed
+# past because it exits several steps earlier. A green smoke test therefore said
+# nothing whatever about whether the GUI launch worked, which is worth
+# remembering the next time this file grows a check.
+$noguiFlag = '0'; if ($NoGui) { $noguiFlag = '1' }
+if ($NoGui) {
+  # Said here, at the launch, and not only in the help text. This is the last
+  # thing on the screen before the program starts, and the person reading it may
+  # otherwise sit waiting for a window that is never coming. Without
+  # libhalsim_gui nothing writes the HAL control word, so the robot comes up
+  # disabled and stays there; Phoenix gates motor output on that state, so it
+  # will not drive a motor.
+  Warn "-NoGui: no Simulation GUI, so there is no Enable - it stays disabled"
+  Say  "Phoenix gates motor output on the enable state, so this run reads and"
+  Say  "reports but drives nothing. Ctrl-C when you are done."
+} else {
+  Say "OpMode + Enable are in the Simulation GUI window"
+}
 Say "Tuner X: 127.0.0.1"
-wsl.exe -d $Distro -- bash -c "NOGUI=$nogui BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+try {
+  wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+} finally {
+  # Stopping the bridge is a SAFETY step, not tidying. Closing its socket is what
+  # re-centres the virtual pad: padd.py neutralises every axis and button the
+  # moment the connection drops. Without it a pad left mid-trigger would go on
+  # commanding arm.runFast() - 6 V - to a robot that is still enabled.
+  #
+  # A finally does not run on every Ctrl-C path, so this is not the only defence:
+  # bench-up.sh kills a stale padd.py at the start of every session, and an
+  # orphaned bridge then fails its next write and exits on its own.
+  if ($bridge) {
+    if (-not $bridge.HasExited) {
+      Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
+    }
+    Say "controller bridge stopped; the virtual pad is re-centred"
+  }
+}
