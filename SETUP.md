@@ -152,7 +152,7 @@ enable state, so a disabled robot reads telemetry fine and moves nothing.
 | Flag | Effect |
 |---|---|
 | `-Project <path>` | Work on that project instead of the current directory |
-| `-Controller` | Also hand the gamepad to the sim |
+| `-NoController` | Do not stream a gamepad in. One is streamed by default |
 | `-SmokeTest` | Verify the rig, no GUI, no motion |
 | `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
@@ -169,7 +169,7 @@ disabled and **stays disabled for the whole run**: it opens the CAN bus, serves
 Tuner X on 1250 and NetworkTables on 5810 and streams telemetry, but Phoenix
 gates motor output on the DriverStation enable state, so it reads and reports and
 drives nothing. That is what it is for — Tuner X sessions, reading a device, and
-machines where the GUI will not open. `-Controller` alongside it has nothing to
+machines where the GUI will not open. A gamepad alongside it has nothing to
 drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
 its state into the HAL, and `-NoGui` does not load it, so the pad is never read
 at all.
@@ -181,8 +181,7 @@ use. Press **Ctrl+Shift+P** and type "CAN":
 
 | Command | What it does |
 |---|---|
-| `WPILib: CAN Simulate Robot Code` | Runs against the real hardware |
-| `WPILib: CAN Simulate Robot Code (with controller)` | ...and streams your Xbox pad in |
+| `WPILib: CAN Simulate Robot Code` | Runs against the real hardware, gamepad included |
 | `WPILib: CAN Bench: Verify the rig (no GUI, no motion)` | The smoke test |
 
 Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
@@ -298,11 +297,19 @@ this file at all. `-SmokeTest` answers that question without moving anything.
 
 ## 5. The controller
 
-Plug an Xbox pad into Windows and add `-Controller`. That is the whole procedure.
+Plug an Xbox pad into Windows. That is the whole procedure — a gamepad is
+streamed in by default, and if none is plugged in the bench says so and carries
+on without one.
 
 ```powershell
-C:\path\to\canable-bench\run-bench.ps1 -Controller
+C:\path\to\canable-bench\run-bench.ps1               # pad included
+C:\path\to\canable-bench\run-bench.ps1 -NoController # without
 ```
+
+It was not always the default. While the pad had to be handed to WSL over usbipd
+it cost two admin prompts, an unplug/replug and the pad being unusable in Windows
+for the whole session, so it had to be asked for. Now that only its *state*
+crosses, the flag was just a step between you and a working controller.
 
 **The pad never leaves Windows.** It is not handed to Linux, so there is no admin
 prompt, no unplug/replug, and Steam and the Xbox app keep working while the bench
@@ -323,7 +330,7 @@ project's `simgui-ds.json`.
 Two things to know:
 
 - **Start the bench before you expect the pad to appear.** The GUI enumerates
-  joysticks once, at startup. `-Controller` creates the virtual pad during
+  joysticks once, at startup. The bench creates the virtual pad during
   bring-up, before the robot launches, so it is always there in time — but a pad
   plugged into Windows *after* the sim window opens still will not show up.
 - **Xbox pads only.** XInput does not see a DualSense, DualShock or 8BitDo
@@ -431,7 +438,7 @@ disconnects; that is expected, not a fault.
 | `could not copy natives into ...` / `cannot open the bench lock at ...` | Ownership clash from something running as the wrong user. `wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc /opt/bench`, then re-run. |
 | `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Close the other Simulation GUI window, or Ctrl-C its terminal, then retry. If there is no window — the terminal was closed and the process was orphaned — stop it from PowerShell with `wsl -d Ubuntu-24.04 -- kill <pid>` (the message prints the pid), or bluntly `wsl -d Ubuntu-24.04 -- pkill -f "[r]obot.jar"`. Do **not** type `kill <pid>` on its own: in PowerShell that is `Stop-Process` against a *Windows* pid. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
 | `hardware native missing: ...PhoenixTools...` | The CTRE tools archive didn't extract. Re-run `setup.ps1`; the harness refuses to launch half-swapped rather than run on a mixed library set. |
-| Controller not in the GUI | Drag it from *System Joysticks* onto *Joysticks[0]* and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run with `-Controller` and check its minimised window for an error. |
+| Controller not in the GUI | Drag it from *System Joysticks* onto *Joysticks[0]* and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run and check the bridge's minimised window for an error. If the bench said "no XInput controller found", Windows cannot see the pad at all — wake it with its Guide button, or switch it into XInput mode. |
 | `no XInput controller found` | The pad is off, asleep, or in DirectInput mode. Press its Guide button to wake it; for a DualSense or 8BitDo, switch it to XInput mode. |
 | `Device busy (exported)` | Unplug and replug the controller, then retry. |
 | Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it. |

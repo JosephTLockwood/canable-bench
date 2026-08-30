@@ -146,6 +146,51 @@ function Get-BenchUsbDevices {
   return $out
 }
 
+function Test-BenchXInputPad {
+  <#
+    Which XInput slot holds a controller, or -1 if none does.
+
+    Asked on the Windows side BEFORE the bridge is started, so that "you have no
+    pad plugged in" can be said in the main console where the operator is looking,
+    rather than inside the bridge's own minimised window where nobody would see it.
+
+    XInput only, the same limit the bridge has: a DualSense, DualShock or 8BitDo
+    running in DirectInput mode is invisible here and reports as no pad.
+
+    A missing xinput1_4.dll throws rather than returning a code. It ships with
+    Windows 8 and later so that should not happen, but a throw here would abort a
+    launch that has nothing to do with controllers - so it is caught and reported
+    as "no pad", which is the truth from the caller's point of view.
+  #>
+  if (-not ('Bench.XInputProbe' -as [type])) {
+    Add-Type -Namespace Bench -Name XInputProbe -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct PADSTATE {
+  public uint dwPacketNumber;
+  public ushort wButtons;
+  public byte bLeftTrigger;
+  public byte bRightTrigger;
+  public short sThumbLX;
+  public short sThumbLY;
+  public short sThumbRX;
+  public short sThumbRY;
+}
+[System.Runtime.InteropServices.DllImport("xinput1_4.dll")]
+public static extern uint XInputGetState(uint dwUserIndex, out PADSTATE pState);
+'@
+  }
+  for ($i = 0; $i -lt 4; $i++) {
+    $st = New-Object Bench.XInputProbe+PADSTATE
+    try {
+      # 0 is ERROR_SUCCESS; an empty slot answers ERROR_DEVICE_NOT_CONNECTED.
+      if ([Bench.XInputProbe]::XInputGetState($i, [ref]$st) -eq 0) { return $i }
+    } catch {
+      return -1
+    }
+  }
+  return -1
+}
+
 function Test-BenchDeviceInDistro {
   <#
     Is a USB device with this vid:pid actually on the distro's USB bus?

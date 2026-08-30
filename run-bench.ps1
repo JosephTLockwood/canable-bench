@@ -21,7 +21,7 @@
 
     C:\path\to\canable-bench\run-bench.ps1 -Project C:\path\to\YourRobotProject
 
-    -Controller        stream an Xbox pad into the sim (it stays on Windows)
+    -NoController      do not stream a gamepad into the sim
     -SmokeTest         verify the rig, no GUI, no motion
     -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
@@ -49,7 +49,20 @@ param(
   # 'auto' reads the bus name out of your own source. Override only if you know
   # you need to.
   [string]$BusName  = 'auto',
+  # A gamepad is streamed in BY DEFAULT.
+  #
+  # That was not always the right call. When the pad had to be handed to WSL over
+  # usbipd it cost two admin prompts, an unplug/replug dance, and the pad being
+  # unusable in Windows for the whole session - so it plainly had to be asked for.
+  # None of that is true any more: the pad never leaves Windows and the cost is one
+  # small process. The flag that used to protect you from all that had become just
+  # a step between a student and a working controller.
+  #
+  # -Controller is kept, and now does nothing, so older notes and scripts still run.
   [switch]$Controller,
+  # Opt OUT. Worth keeping: it makes a session with no pad completely silent, and
+  # it is the switch to reach for if the bridge ever gets in the way.
+  [switch]$NoController,
   [switch]$SmokeTest,
   # No Simulation GUI - and so no Enable either: the HAL control word is written
   # by libhalsim_gui and by nothing else, and halsim_ds_socket is a stub in this
@@ -309,7 +322,13 @@ $RunId = [guid]::NewGuid().ToString('N')
 # *.py as well as *.sh now: padd.py is the virtual gamepad daemon and lives
 # alongside the shell scripts. Copying only *.sh meant it never arrived, and the
 # failure would have been a pad that silently never appeared.
-$padFlag = '0'; if ($Controller) { $padFlag = '1' }
+# One derived value, used everywhere below, so the default lives in exactly one
+# place. NOT named $controller: PowerShell variable names are case-INSENSITIVE, so
+# that would be the same variable as the [switch]$Controller parameter and
+# assigning to it would be a terminating type error - the identical bug that
+# shipped here as $nogui and aborted every GUI launch.
+$useController = (-not $NoController)
+$padFlag = '0'; if ($useController) { $padFlag = '1' }
 wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PAD=$padFlag /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
 if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
 
@@ -318,10 +337,11 @@ if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
 # padd.py must be listening before anything connects to it, and the joystick node
 # must exist before the sim enumerates - which it does once, at startup.
 #
-# The pad never leaves Windows now. Windows reads it with XInput and streams the
-# state in; there is no usbipd bind, no admin prompt, no unplug/replug, and Steam
-# and the Xbox app keep working while the bench runs.
-if ($Controller) {
+# The pad never leaves Windows. Windows reads it with XInput and streams the state
+# in; there is no usbipd bind, no admin prompt, no unplug/replug, and Steam and the
+# Xbox app keep working while the bench runs. That is why this is on by default and
+# why -NoController, not -Controller, is the flag worth having.
+if ($useController) {
   Head "controller"
   if ($NoGui -or $SmokeTest) {
     # libhalsim_gui is the only extension that enumerates a joystick and pumps its
@@ -333,24 +353,38 @@ if ($Controller) {
     Warn "no Simulation GUI in this mode, so nothing would read the gamepad"
     Say  "skipping the controller bridge"
   } else {
-    # Start-Process -ArgumentList adds NO quoting, so the argument line is built
-    # here as ONE string with the script path explicitly quoted. A bench directory
-    # containing a space would otherwise arrive as two arguments, and powershell
-    # would report a script it cannot find - naming half a path.
-    $bridgeScript = Join-Path $Bench 'pad-bridge.ps1'
-    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $bridgeScript + '"'
-    $bridge = $null
-    try {
-      $bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -PassThru -WindowStyle Minimized
-    } catch {
+    # Ask BEFORE starting anything. The bridge exits with a perfectly good
+    # explanation when there is no pad, but it does so inside a minimised window
+    # that nobody reads - so the one case here that is not an error at all would
+    # have looked like a silent failure. Now it is a sentence, in the console the
+    # operator is already watching.
+    $padSlot = Test-BenchXInputPad
+    if ($padSlot -lt 0) {
+      Warn "no XInput controller found - running without one"
+      Say  "That is fine; the sim still runs. Plug an Xbox-compatible pad in and"
+      Say  "start again if you wanted one. A DualSense, DualShock or 8BitDo has to"
+      Say  "be switched into XInput mode before Windows will show it at all."
       $bridge = $null
-    }
-    if ($bridge) {
-      Ok "controller bridge started (pid $($bridge.Id)) - the pad stays on Windows"
-      Say "its window is minimised; it re-centres the pad when it stops"
     } else {
-      Warn "could not start the controller bridge - continuing without it"
-      Warn "the sim will run, but joystick bindings will do nothing"
+      # Start-Process -ArgumentList adds NO quoting, so the argument line is built
+      # here as ONE string with the script path explicitly quoted. A bench directory
+      # containing a space would otherwise arrive as two arguments, and powershell
+      # would report a script it cannot find - naming half a path.
+      $bridgeScript = Join-Path $Bench 'pad-bridge.ps1'
+      $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $bridgeScript + '"'
+      $bridge = $null
+      try {
+        $bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -PassThru -WindowStyle Minimized
+      } catch {
+        $bridge = $null
+      }
+      if ($bridge) {
+        Ok "controller bridge started (pid $($bridge.Id)) - the pad stays on Windows"
+        Say "its window is minimised; it re-centres the pad when it stops"
+      } else {
+        Warn "could not start the controller bridge - continuing without it"
+        Warn "the sim will run, but joystick bindings will do nothing"
+      }
     }
   }
 }

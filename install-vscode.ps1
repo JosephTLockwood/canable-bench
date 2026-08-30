@@ -43,7 +43,7 @@ function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
 
 $ExtId      = 'canable-bench.canable-bench'
-$ExtVersion = '0.1.0'
+$ExtVersion = '0.2.0'
 $ExtFolder  = "$ExtId-$ExtVersion"
 $Source     = Join-Path $Bench 'vscode-ext'
 
@@ -80,16 +80,18 @@ if ($extDirs.Count -eq 0) {
 # "could not update ... restored it unchanged" messages that made a working
 # install look broken. The guard did protect the file every time; it just should
 # never have been asked to.
-$vscodeRunning = (@(Get-Process -Name 'Code' -ErrorAction SilentlyContinue).Count -gt 0)
-if ($vscodeRunning) {
-  Warn "VS Code is running, so the extension list will not be edited."
-  Say  "The extension files will still be installed. To finish:"
-  Say  "    1. close VS Code completely"
-  Say  "    2. run this script again"
+if (@(Get-Process -Name 'Code' -ErrorAction SilentlyContinue).Count -gt 0) {
+  Warn "VS Code is running. Close it completely, then run this again."
   Say  ""
-  Say  "In practice VS Code often picks a new extension folder up on its own and"
-  Say  "records it for you, so check the Command Palette first - you may be done."
+  Say  "Nothing has been changed."
   Say  ""
+  Say  "This refuses to work on a live editor rather than half-working. Installing"
+  Say  "means removing whatever version is there before writing the new one, and"
+  Say  "the extension list cannot be edited underneath a running VS Code - it owns"
+  Say  "that file and rewrites it from memory. Doing only the first half would"
+  Say  "leave the list pointing at a folder that no longer exists, which is a worse"
+  Say  "state than the one you started in."
+  exit 1
 }
 
 function Update-ExtensionsManifest([string]$extDir, [string]$folderName, [bool]$remove) {
@@ -197,7 +199,7 @@ foreach ($extDir in $extDirs) {
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 
   if ($Uninstall) {
-    if (-not $vscodeRunning) { [void](Update-ExtensionsManifest $extDir $ExtFolder $true) }
+    [void](Update-ExtensionsManifest $extDir $ExtFolder $true)
     Ok "removed from WPILib $year"
     continue
   }
@@ -217,17 +219,13 @@ foreach ($extDir in $extDirs) {
     continue
   }
 
-  if ($vscodeRunning) {
-    Ok "files installed into WPILib $year (extension list left alone)"
+  $reg = Update-ExtensionsManifest $extDir $ExtFolder $false
+  if ($reg) {
+    Ok "installed and registered in WPILib $year"
   } else {
-    $reg = Update-ExtensionsManifest $extDir $ExtFolder $false
-    if ($reg) {
-      Ok "installed and registered in WPILib $year"
-    } else {
-      Warn "files copied into WPILib $year, but the manifest was not updated"
-      Warn "VS Code may still find it by scanning; if the command does not appear,"
-      Warn "that is why."
-    }
+    Warn "files copied into WPILib $year, but the manifest was not updated"
+    Warn "VS Code may still find it by scanning; if the command does not appear,"
+    Warn "that is why."
   }
   $installed++
 }
@@ -242,8 +240,7 @@ if ($installed -eq 0) {
 }
 Ok "restart VS Code, then: Ctrl+Shift+P"
 Say ""
-Say "    WPILib: CAN Simulate Robot Code                    run against real hardware"
-Say "    WPILib: CAN Simulate Robot Code (with controller)  ...and stream your pad in"
-Say "    WPILib: CAN Bench: Verify the rig (no GUI, no motion)"
+Say "    WPILib: CAN Simulate Robot Code                        run on real hardware"
+Say "    WPILib: CAN Bench: Verify the rig (no GUI, no motion)   the smoke test"
 Say ""
 Say "Ctrl-C in that terminal is the clean way to stop the robot."

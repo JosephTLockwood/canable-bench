@@ -96,11 +96,12 @@ function run(context, extraArgs, terminalName) {
 
 function activate(context) {
   context.subscriptions.push(
+    // No -Controller variant. A gamepad is streamed in by default now, and a
+    // second near-identical entry in the palette was a choice nobody could make
+    // usefully - the two differed only in whether the thing you already plugged
+    // in would work. If there is no pad, run-bench.ps1 says so and carries on.
     vscode.commands.registerCommand('canableBench.simulate', function () {
       run(context, [], 'CAN Simulate');
-    }),
-    vscode.commands.registerCommand('canableBench.simulateController', function () {
-      run(context, ['-Controller'], 'CAN Simulate (controller)');
     }),
     vscode.commands.registerCommand('canableBench.smokeTest', function () {
       run(context, ['-SmokeTest'], 'CAN Bench smoke test');

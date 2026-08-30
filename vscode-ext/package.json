@@ -2,7 +2,7 @@
   "name": "canable-bench",
   "displayName": "CANable Bench",
   "description": "Run robot code against real CTRE hardware over a CANable adapter, from inside VS Code.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "canable-bench",
   "license": "MIT",
   "engines": {
@@ -21,11 +21,6 @@
         "command": "canableBench.simulate",
         "category": "WPILib",
         "title": "CAN Simulate Robot Code"
-      },
-      {
-        "command": "canableBench.simulateController",
-        "category": "WPILib",
-        "title": "CAN Simulate Robot Code (with controller)"
       },
       {
         "command": "canableBench.smokeTest",

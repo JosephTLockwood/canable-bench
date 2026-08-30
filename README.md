@@ -29,7 +29,7 @@ than the current directory.
 | `setup.ps1` | One-time machine setup. Idempotent. |
 | `run-bench.ps1` | Build on Windows, then run against hardware. |
 | `run-bench.ps1 -SmokeTest` | Verify the rig. No GUI, no motion. |
-| `run-bench.ps1 -Controller` | Stream an Xbox pad into the sim. It stays on Windows. |
+| `run-bench.ps1 -NoController` | Skip the gamepad. A pad is streamed in by default. |
 | `run-bench.ps1 -SkipBuild` | Relaunch the jar you already built. |
 | `run-bench.ps1 -RefreshNatives` | Re-extract the Linux JNI natives. |
 | `install-vscode.ps1` | Add the CAN commands to WPILib's VS Code. Re-run after a WPILib upgrade. |
