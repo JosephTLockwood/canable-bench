@@ -150,9 +150,48 @@ Ok "running"
 Head "CAN adapter"
 $can = Get-BenchCanAdapter
 if (-not $can) { Fail "no CANable found. Is it plugged in? (usbipd state)" }
-if ($can.State -eq 'Attached') {
+
+function Test-AdapterInDistro([string]$VidPid) {
+  <#
+    Is the adapter actually on the distro's USB bus?
+
+    usbipd's "Attached" is derived from a stored ClientIPAddress, and that outlives
+    the client: unregister the distro, or let the VM shut down, and usbipd still
+    reports Attached for a machine that no longer exists. Trusting it meant
+    skipping the attach and only finding out two steps later, from bench-up.sh,
+    that the adapter was nowhere.
+
+    Reads sysfs rather than looking for /dev/ttyACM* or a gs_usb netdev, because
+    both of those need modules that bench-up.sh has not loaded yet at this point.
+    The USB device itself is visible as soon as usbip attaches it, driver or not.
+
+    One grep, and deliberately no shell variables or $( ) anywhere: a loop reading
+    $d/idVendor arrives at bash with the inner substitutions emptied when it is
+    passed through `wsl.exe -- bash -c`, and fails as "cat: /idVendor: No such
+    file". The uevent file carries the same information on one line.
+  #>
+  $parts = $VidPid -split ':'
+  if ($parts.Count -ne 2) { return $false }
+  # uevent writes PRODUCT=<vid>/<pid>/<bcd> with LEADING ZEROS STRIPPED, so a pad
+  # at 045e:028e appears there as 45e/28e. Strip them or nothing ever matches.
+  $v = $parts[0] -replace '^0+', ''
+  $p = $parts[1] -replace '^0+', ''
+  $probe = "grep -qsF -- 'PRODUCT=$v/$p/' /sys/bus/usb/devices/*/uevent && echo yes"
+  return (@(wsl.exe -d $Distro -u root -- bash -c $probe) -contains 'yes')
+}
+
+if ($can.State -eq 'Attached' -and (Test-AdapterInDistro $can.VidPid)) {
   Ok "already attached ($($can.VidPid))"
 } else {
+  if ($can.State -eq 'Attached') {
+    # Stale. Detach so the attach below has something to do; this needs no admin.
+    Warn "usbipd says the adapter is attached, but $Distro cannot see it"
+    Say  "re-attaching (the distro was rebuilt or the VM restarted)"
+    usbipd detach --busid $can.BusId | Out-Null
+    Start-Sleep -Seconds 2
+    $can = Get-BenchCanAdapter
+    if (-not $can) { Fail "the adapter disappeared while detaching it" }
+  }
   if ($can.State -eq 'NotShared') {
     Say "binding (admin prompt)"
     $rc = Invoke-BenchElevated -FilePath 'usbipd' -ArgList @('bind', '--busid', $can.BusId)
@@ -336,11 +375,18 @@ if ($SmokeTest) {
   # root-owned libraries behind and "verify the rig" would break the rig.
   # rm first: without it a failed redirect would leave the PREVIOUS run's log
   # in place and a stale pass could be reported as this run's result.
-  # Single-quoted format string on purpose: $? must survive into bash, and "$log.rc"
-  # in a double-quoted PowerShell string would be parsed as a PROPERTY access on
-  # $log and silently expand to nothing.
-  $runCmd = ('rm -f {0} {0}.rc; NOGUI=1 BENCH_CWD=''{1}'' timeout 25 /opt/bench/run-robot.sh > {0} 2>&1; echo $? > {0}.rc' -f $log, $repoWsl)
+  # How long the program stayed up is measured HERE, on the stopwatch, rather than
+  # inferred from `timeout`'s exit status. That status turned out not to mean what
+  # it looks like it means: a run that plainly lasted 24 of its 25 seconds still
+  # reported 0 rather than 124, so gating on 124 failed a perfectly healthy rig.
+  # Wall-clock duration answers the only question being asked - did it stay up? -
+  # and needs no $? plumbing through two layers of quoting to get back here.
+  $window = 25
+  $runCmd = ('rm -f {0}; NOGUI=1 BENCH_CWD=''{1}'' timeout {2} /opt/bench/run-robot.sh > {0} 2>&1; true' -f $log, $repoWsl, $window)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
   wsl.exe -d $Distro -- bash -c $runCmd
+  $sw.Stop()
+  $lived = [math]::Round($sw.Elapsed.TotalSeconds, 1)
   # 'Could not transmit CAN Frame' is Phoenix's own verdict that the wire is dead:
   # a CAN transmitter needs at least one other node to ACK, so it appears exactly
   # when nothing else is powered on the bus. Shown, not gated on - the pass/fail
@@ -359,19 +405,16 @@ if ($SmokeTest) {
   if (-not $sim)  { $sim  = '0' }
   Write-Host ""
 
-  # `timeout` exits 124 when it had to kill the program - which here means the robot
-  # was still alive at the end of the window. That is the outcome we want. Any other
-  # code means it exited on its own, and a robot that printed "CANbus Connected" and
-  # then died two seconds later would otherwise have satisfied every grep below.
-  $rc = @(wsl.exe -d $Distro -- bash -c ('cat {0}.rc 2>/dev/null' -f $log)) |
-        Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1
-  if (-not $rc) {
-    Fail "FAIL - the smoke run left no exit status behind, so nothing here can say
-          whether the robot program stayed up. Treating that as a failure."
-  }
-  if ([int]$rc -ne 124) {
-    Fail "FAIL - the robot program exited on its own (status $rc) instead of running
-          for the whole 25 s window. It did not just sit there working.
+  # Checked before the log greps: "it did not stay up" explains everything else,
+  # and run-robot.sh's own [FAIL] line is already in the log above saying why. The
+  # failure this catches is a robot that prints "CANbus Connected" and then dies,
+  # which otherwise satisfies every pattern below and reads as a clean pass.
+  # The margin is generous on purpose - the real failure mode is dying in the first
+  # second or two, not finishing a whisker early.
+  if ($lived -lt ($window - 6)) {
+    Fail "FAIL - the robot program only stayed up $lived s of its ${window}s window.
+          It started and then quit. Any [FAIL] line above says why; if there is
+          none, the full log has the stack trace.
           Full log: wsl -d $Distro -- cat $log"
   }
   if ([int]$real -eq 0 -or [int]$sim -gt 0) {
