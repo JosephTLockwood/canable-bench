@@ -1,8 +1,8 @@
 # canable-bench
 
 Run a WPILib robot project against **real** CTRE hardware over a cheap CANable
-adapter — with the WPILib Simulation GUI, a game controller, and Phoenix
-Tuner X — instead of a CANivore.
+adapter — with the WPILib Simulation GUI, up to four game controllers, and
+Phoenix Tuner X — instead of a CANivore.
 
 This is a standalone tool. It lives outside your robot code and works on any
 WPILib project; by default it operates on the directory you are standing in.
@@ -29,7 +29,8 @@ than the current directory.
 | `setup.ps1` | One-time machine setup. Idempotent. |
 | `run-bench.ps1` | Build on Windows, then run against hardware. |
 | `run-bench.ps1 -SmokeTest` | Verify the rig. No GUI, no motion. |
-| `run-bench.ps1 -NoController` | Skip the gamepad. A pad is streamed in by default. |
+| `run-bench.ps1 -NoController` | Skip the gamepads. They are streamed in by default. |
+| `run-bench.ps1 -Pads 4` | Reserve four joysticks for pads plugged in later. |
 | `run-bench.ps1 -SkipBuild` | Relaunch the jar you already built. |
 | `run-bench.ps1 -RefreshNatives` | Re-extract the Linux JNI natives. |
 | `install-vscode.ps1` | Add the CAN commands to WPILib's VS Code. Re-run after a WPILib upgrade. |
@@ -40,7 +41,7 @@ than the current directory.
 setup.ps1          one-time setup (Windows entry point)
 run-bench.ps1      per-session launcher (Windows entry point)
 install-vscode.ps1 puts the CAN commands into WPILib's VS Code
-pad-bridge.ps1     reads an Xbox pad with XInput, streams it into WSL
+pad-bridge.ps1     reads up to four Xbox pads with XInput, streams them into WSL
 vscode-ext/        the VS Code extension those commands come from
 SETUP.md           full instructions for a new computer
 lib/
@@ -50,7 +51,7 @@ wsl/
   bench-up.sh      reinstalls modules, brings up the bus, reports what answered
   stage.sh         installs the Windows-built jar; refreshes Linux natives
   run-robot.sh     overlays hardware natives and launches the jar
-  padd.py          virtual gamepad: uinput device fed by pad-bridge.ps1
+  padd.py          virtual gamepads: uinput devices fed by pad-bridge.ps1
 prebuilt/<kernel>/ stripped kernel modules, so most machines skip the build
 reference/
   BenchAuto.java   optional @Autonomous that MOVES a real arm - 3 V for 0.6 s

@@ -1,8 +1,8 @@
 # Setting up the CANable bench on a new computer
 
 Run your robot code against **real** CTRE hardware over a ~$30 CANable adapter,
-with the WPILib Simulation GUI, a game controller, and Phoenix Tuner X — no
-CANivore and no roboRIO.
+with the WPILib Simulation GUI, up to four game controllers, and Phoenix
+Tuner X — no CANivore and no roboRIO.
 
 Two commands. `setup.ps1` once per computer, `run-bench.ps1` every session.
 
@@ -21,7 +21,7 @@ directory you are standing in, or on whatever you pass to `-Project`.
 | CANable adapter | USB-to-CAN, **slcan** firmware (`16d0:117e`) or candleLight/gs_usb (`1d50:606f`) |
 | A CTRE device | Talon FX / Talon FXS / CANcoder, with **its own 12 V supply** |
 | 120 Ω termination | On the bus. The CANable usually has a jumper or solder bridge |
-| Game controller | Optional. Xbox pads are known to work |
+| Game controller | Optional, and up to four. Xbox pads are known to work |
 
 **Windows**
 
@@ -152,7 +152,9 @@ enable state, so a disabled robot reads telemetry fine and moves nothing.
 | Flag | Effect |
 |---|---|
 | `-Project <path>` | Work on that project instead of the current directory |
-| `-NoController` | Do not stream a gamepad in. One is streamed by default |
+| `-NoController` | Do not stream gamepads in. They are streamed by default |
+| `-Pads 4` | Force four virtual pads, for controllers that arrive later |
+| `-NoIdentify` | Do not buzz each pad to say which `Joystick[]` it is |
 | `-SmokeTest` | Verify the rig, no GUI, no motion |
 | `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
@@ -171,8 +173,8 @@ gates motor output on the DriverStation enable state, so it reads and reports an
 drives nothing. That is what it is for — Tuner X sessions, reading a device, and
 machines where the GUI will not open. A gamepad alongside it has nothing to
 drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
-its state into the HAL, and `-NoGui` does not load it, so the pad is never read
-at all.
+its state into the HAL, and `-NoGui` does not load it, so the pads are never
+read at all.
 
 ### From inside VS Code, without a terminal
 
@@ -181,7 +183,7 @@ use. Press **Ctrl+Shift+P** and type "CAN":
 
 | Command | What it does |
 |---|---|
-| `WPILib: CAN Simulate Robot Code` | Runs against the real hardware, gamepad included |
+| `WPILib: CAN Simulate Robot Code` | Runs against the real hardware, gamepads included |
 | `WPILib: CAN Bench: Verify the rig (no GUI, no motion)` | The smoke test |
 
 Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
@@ -269,7 +271,7 @@ Two things about that trigger are worth knowing, because neither is guessable:
 
 **Why that is sharper than it reads.** Enable is a cheap input. The cheapest
 other way to move this arm is a controller handed over to WSL and a trigger
-deliberately pulled — the `setJoystickAxis` route in [§5](#5-the-controller)
+deliberately pulled — the `setJoystickAxis` route in [§5](#5-the-controllers)
 needs no pad, but it needs you to write the code first — whereas this costs one
 click on the button whose entire job is to be clicked. The list entry leads with
 `MOVES ARM` for that reason: the entry next to it is a `My Auto` whose
@@ -295,53 +297,93 @@ this file at all. `-SmokeTest` answers that question without moving anything.
 
 ---
 
-## 5. The controller
+## 5. The controllers
 
-Plug an Xbox pad into Windows. That is the whole procedure — a gamepad is
-streamed in by default, and if none is plugged in the bench says so and carries
-on without one.
+Plug up to four Xbox pads into Windows. That is the whole procedure — gamepads
+are streamed in by default, and if none is plugged in the bench says so and
+carries on.
 
 ```powershell
-C:\path\to\canable-bench\run-bench.ps1               # pad included
+C:\path\to\canable-bench\run-bench.ps1               # pads included
 C:\path\to\canable-bench\run-bench.ps1 -NoController # without
+C:\path\to\canable-bench\run-bench.ps1 -Pads 4       # room for four, plugged in or not
 ```
 
-It was not always the default. While the pad had to be handed to WSL over usbipd
+It was not always the default. While a pad had to be handed to WSL over usbipd
 it cost two admin prompts, an unplug/replug and the pad being unusable in Windows
 for the whole session, so it had to be asked for. Now that only its *state*
 crosses, the flag was just a step between you and a working controller.
 
-**The pad never leaves Windows.** It is not handed to Linux, so there is no admin
-prompt, no unplug/replug, and Steam and the Xbox app keep working while the bench
-runs. Windows reads the pad with XInput and streams its state over TCP to a small
-daemon in WSL, which replays it into a `uinput` device. Linux — and therefore the
-Simulation GUI — sees an ordinary wired Xbox 360 controller.
+**The pads never leave Windows.** They are not handed to Linux, so there is no
+admin prompt, no unplug/replug, and Steam and the Xbox app keep working while the
+bench runs. Windows reads them with XInput and streams their state over TCP to a
+small daemon in WSL, which replays it into `uinput` devices. Linux — and
+therefore the Simulation GUI — sees ordinary wired Xbox 360 controllers.
 
-That last part is deliberate rather than cosmetic. The virtual pad declares
+That last part is deliberate rather than cosmetic. Each virtual pad declares
 itself as `045e:028e` with the full `xpad` control set, which is the exact
 identity and layout SDL's controller database has a mapping for. The GUI applies
 that mapping, so the axes and buttons land where WPILib expects them for the same
 reason they do with a real pad: it cannot tell the difference.
 
-**In the GUI, drag the pad from *System Joysticks* onto *Joysticks[0]*** the
-first time, and leave **Map gamepad** ticked. The binding is saved in your
+### Which pad is which
+
+**XInput slot N drives `Joystick[N]`, for the whole session.** Nothing is
+renumbered while you are driving: unplug the pad on `Joystick[1]` and
+`Joystick[2]` carries on being `Joystick[2]`, and a pad plugged back into the
+slot it left picks up its old joystick with nothing to re-do.
+
+You cannot see slot numbers on the hardware — a wired Xbox pad has no quadrant
+light — so with two or more pads the bench **buzzes each one in turn** during
+bring-up and prints which `Joystick[]` it just buzzed. Hold the pads while it
+does. `-NoIdentify` turns that off, and a third-party pad with no rumble motors
+stays quiet, which is why the same mapping is printed on screen as well.
+
+The virtual devices also carry their index in the *name* the GUI shows, so the
+*System Joysticks* list reads `canable-bench pad 0 (Xbox 360 Controller)`,
+`… pad 1`, and so on. **Drag each one onto the matching `Joysticks[]` slot** the
+first time, and leave **Map gamepad** ticked. The bindings are saved in your
 project's `simgui-ds.json`.
 
-Two things to know:
+> All four pads share one controller-database GUID, because they share one
+> identity — the same thing that happens with two identical real Xbox pads on a
+> real Driver Station. The saved bindings are matched by that GUID, so if they
+> ever come back attached to each other's slots, drag them again; the names in
+> the list tell you which is which.
 
-- **Start the bench before you expect the pad to appear.** The GUI enumerates
-  joysticks once, at startup. The bench creates the virtual pad during
-  bring-up, before the robot launches, so it is always there in time — but a pad
-  plugged into Windows *after* the sim window opens still will not show up.
+How many pads exist is decided at bring-up, from what is plugged in: enough to
+reach the **highest** occupied XInput slot, and never fewer than one. Slots fill
+from 0 upwards as you plug pads in, so that normally means "one per pad". If
+there is a gap — pads in slots 0 and 2, nothing in 1 — the bench says so, and the
+joystick in the middle exists and reads neutral. Unplug and replug the pads in
+order if you would rather the numbers ran without a hole.
+
+Three things to know:
+
+- **Start the bench before you expect a pad to appear.** The GUI enumerates
+  joysticks once, at startup. The bench creates the virtual pads during
+  bring-up, before the robot launches, so they are always there in time — but a
+  pad plugged into Windows *after* the sim window opens can only be used if a
+  virtual pad was already waiting for its slot. A controller plugged into slot 0
+  or 1 of a two-pad session picks up straight away; one plugged into slot 2 of
+  that session cannot, and the bridge's window says so. **`-Pads 4` is the
+  answer if people will be arriving with controllers** — it reserves all four
+  joysticks up front, at the cost of joysticks in the sim's list that nothing is
+  holding yet.
 - **Xbox pads only.** XInput does not see a DualSense, DualShock or 8BitDo
   running in DirectInput mode. Most of those have a switch or a key combination
   that puts them into XInput mode; there is no USB-passthrough fallback any more.
+- **A pad that goes away is held at neutral, not frozen.** Unplug one mid-session
+  and its joystick reads centred with every button released, while the other pads
+  carry on untouched.
 
-If the bridge stops for any reason — you close its window, the pad is unplugged,
-the session ends — every axis and button is driven back to neutral immediately.
-That matters more than it sounds: `leftTrigger` is bound to `arm.runFast()` at
-6 V in the workshop project, and a link that simply stopped would leave the last
-value latched.
+If the bridge stops for any reason — you close its window, the session ends,
+Windows stops talking — every axis and button on **every** pad is driven back to
+neutral immediately. That matters more than it sounds: `leftTrigger` is bound to
+`arm.runFast()` at 6 V in the workshop project, and a link that simply stopped
+would leave the last value latched. All four pads travel down one TCP connection
+precisely so that this is one event on one path rather than four that have to
+agree.
 
 The alternative that needs no pad at all is `DriverStationSim.setJoystickAxis` /
 `setJoystickButton`, injecting values from your own code.
@@ -438,8 +480,11 @@ disconnects; that is expected, not a fault.
 | `could not copy natives into ...` / `cannot open the bench lock at ...` | Ownership clash from something running as the wrong user. `wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc /opt/bench`, then re-run. |
 | `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Close the other Simulation GUI window, or Ctrl-C its terminal, then retry. If there is no window — the terminal was closed and the process was orphaned — stop it from PowerShell with `wsl -d Ubuntu-24.04 -- kill <pid>` (the message prints the pid), or bluntly `wsl -d Ubuntu-24.04 -- pkill -f "[r]obot.jar"`. Do **not** type `kill <pid>` on its own: in PowerShell that is `Stop-Process` against a *Windows* pid. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
 | `hardware native missing: ...PhoenixTools...` | The CTRE tools archive didn't extract. Re-run `setup.ps1`; the harness refuses to launch half-swapped rather than run on a mixed library set. |
-| Controller not in the GUI | Drag it from *System Joysticks* onto *Joysticks[0]* and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run and check the bridge's minimised window for an error. If the bench said "no XInput controller found", Windows cannot see the pad at all — wake it with its Guide button, or switch it into XInput mode. |
-| `no XInput controller found` | The pad is off, asleep, or in DirectInput mode. Press its Guide button to wake it; for a DualSense or 8BitDo, switch it to XInput mode. |
+| Controller not in the GUI | Drag it from *System Joysticks* onto the matching *Joysticks[]* slot and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run and check the bridge's minimised window for an error. If the bench said "no XInput controller found", Windows cannot see the pad at all — wake it with its Guide button, or switch it into XInput mode. |
+| `no XInput controller found` | The pad is off, asleep, or in DirectInput mode. Press its Guide button to wake it; for a DualSense or 8BitDo, switch it to XInput mode. `Joystick[0]` still exists and reads neutral, and a pad plugged in during the session picks it up without a restart. |
+| A second pad does nothing | It went into an XInput slot this session has no virtual pad for. The number of pads is fixed at bring-up because the GUI enumerates joysticks once, at startup. Restart with `-Pads 4` to reserve all four up front. The bridge's minimised window says which slot the new pad landed in. |
+| Two pads, and the bindings are swapped | Drag them onto the slots you want in *System Joysticks* — the device names carry the index (`canable-bench pad 0`, `… pad 1`). All the pads share one GUID, so a saved `simgui-ds.json` cannot always tell them apart, exactly as with two identical real Xbox pads. |
+| Pads did not buzz during bring-up | Only happens with two or more, and never with `-NoIdentify`. Some third-party XInput pads have no rumble motors; the printed `Joystick[N] <- XInput slot N` map says the same thing. |
 | `Device busy (exported)` | Unplug and replug the controller, then retry. |
 | Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it. |
 | `SIGSEGV ... libhalsim_gui.so ... wpi::glass::Window::Display()` | You closed the **GUI window** rather than pressing Ctrl-C in the terminal. The faulting instruction is the first member access in that function, so the GUI called `Display()` on a window it had already freed: closing the window starts tearing the window list down while the robot's display loop is still walking it. A WPILib alpha race, not yours and not the bench's — but you can avoid it entirely. **Stop the robot with Ctrl-C in the terminal**, and close the window afterwards if it is still there. It is intermittent, it happens after the robot has stopped, and the `hs_err_pid*.log` it leaves in your project is empty (the JVM died too hard to write it); delete it. **See the safety note below** — a crash means no clean shutdown. |
@@ -466,9 +511,11 @@ Worth understanding, because the failure modes are otherwise baffling.
 no `slcan`, no `gs_usb`, not even `vcan` — and **no joystick support**
 (`CONFIG_INPUT_JOYDEV` unset, no `CONFIG_JOYSTICK_XPAD`). So an adapter and a
 gamepad both enumerate and do nothing. We build `slcan`, `vcan`, `vxcan`,
-`gs_usb` and `joydev` against the running kernel. (`joydev` is still needed even
-though no physical pad is forwarded any more: it is what turns the bench's
-virtual `uinput` gamepad into the `/dev/input/js0` the Simulation GUI reads.)
+`gs_usb` and `joydev` against the running kernel. (`evdev` is the one the sim
+needs: GLFW — which is what `libhalsim_gui` uses to read joysticks — scans
+`/dev/input` for `^event[0-9]+$` and has no `joydev` path at all. `joydev` is
+built anyway, because it is what creates the `/dev/input/js*` nodes that `jstest`
+and the bench's own device listing read.)
 
 **WSL wipes those modules on every boot.** `/lib/modules` is an overlay rebuilt
 from a read-only lower layer each time the VM starts, so a `wsl --shutdown`

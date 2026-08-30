@@ -63,9 +63,15 @@ cp -f "$MODSTORE/gs_usb.ko" "$KDST/drivers/net/can/usb/"    2>/dev/null
 cp -f "$MODSTORE/joydev.ko" "$KDST/drivers/input/"          2>/dev/null
 depmod -a
 # No xpad any more. It existed to drive a PHYSICAL pad forwarded over usbipd,
-# and the pad no longer crosses the USB boundary at all - Windows reads it and
-# streams the state to padd.py, which replays it through uinput. joydev stays:
-# it is what turns that uinput device into the /dev/input/js0 the sim reads.
+# and the pads no longer cross the USB boundary at all - Windows reads them and
+# streams the state to padd.py, which replays it through uinput.
+#
+# evdev is the one the sim needs. GLFW - which is what libhalsim_gui uses to read
+# joysticks - scans /dev/input for names matching ^event[0-9]+$ and opens those;
+# it has no joydev path at all. (The regex is visible in the shipped library:
+# strings libhalsim_gui.so | grep event.) joydev stays anyway, because it is what
+# creates the /dev/input/js* nodes that jstest and the checks below read, and
+# those are how you confirm a pad's shape by hand.
 for m in can can_raw slcan evdev joydev hid usbhid cdc_acm; do
   modprobe "$m" 2>/dev/null
 done
@@ -203,18 +209,30 @@ grep -qE '^frames=[0-9]+$' "$REPORT" \
           padding or stray carriage return that did it:
           wsl -d Ubuntu-24.04 -- cat -A $REPORT"
 
-# ------------------------------------------------------------- virtual pad ---
-# The gamepad no longer crosses the USB boundary at all. Windows reads it with
-# XInput and streams the state to padd.py, which replays it into a uinput device
+# ------------------------------------------------------------ virtual pads ---
+# The gamepads no longer cross the USB boundary at all. Windows reads them with
+# XInput and streams the state to padd.py, which replays it into uinput devices
 # here. That removes both UAC prompts, the unplug/replug dance and the xpad
-# module - and it closes the enumeration race, because the pad can be made to
+# module - and it closes the enumeration race, because the pads can be made to
 # exist BEFORE the sim starts rather than having to appear during it.
 #
 # Kill any previous daemon first, exactly as slcand is handled above: a stale
 # padd from a killed session still holds /dev/uinput and port 9877, and the
 # symptom would be a pad that never moves with nothing saying why. The bracketed
 # pattern is not decoration - a bare `pkill -f padd.py` can match its own wrapper.
+#
+# Then WAIT for it to actually go, for the same reason the slcand kill above
+# does. SIGTERM starts an orderly unwind in padd.py - centre every pad, destroy
+# every device - and until that finishes the old process still holds the
+# listening socket. SO_REUSEADDR does not help against a socket that is still
+# being listened on, so racing it turns into "Address already in use" from a new
+# daemon, which reads as a pad that never appeared. The wait grew teeth when the
+# daemon grew pads: there are now up to four devices to tear down, not one.
 pkill -f '[p]add.py' 2>/dev/null
+for _ in $(seq 30); do
+  pgrep -f '[p]add.py' >/dev/null 2>&1 || break
+  sleep 0.1
+done
 modprobe uinput 2>/dev/null
 if [ -e /dev/uinput ]; then
   # It arrives root-owned 0600. The bench user is already in the `input` group
@@ -224,30 +242,70 @@ if [ -e /dev/uinput ]; then
   chmod 660 /dev/uinput 2>/dev/null
 fi
 
-if [ "${BENCH_PAD:-0}" = "1" ]; then
-  step "virtual gamepad"
+# How many pads to create. run-bench.ps1 counts the occupied XInput slots on the
+# Windows side and passes the answer here, because index N is XInput slot N and
+# only Windows can see which slots those are.
+#
+# BENCH_PAD=1 is still honoured, and means one pad. It was the old flag, it is
+# what a note or a hand-run from before this change will say, and taking it as
+# "the number of pads is one" costs a line and keeps those working.
+PAD_COUNT="${BENCH_PADS:-}"
+if [ -z "$PAD_COUNT" ]; then
+  PAD_COUNT=0
+  [ "${BENCH_PAD:-0}" = "1" ] && PAD_COUNT=1
+fi
+# A bad count means no pads, loudly - not a dead bench. run-bench.ps1 validates
+# this before it ever gets here, so reaching this is a hand-run typo, and taking
+# the CAN bus down over a gamepad would be the wrong trade. What it must not do
+# is quietly create some other number of pads than the one asked for.
+case "$PAD_COUNT" in
+  ''|*[!0-9]*)
+    warn "BENCH_PADS='$PAD_COUNT' is not a whole number of pads - creating none."
+    PAD_COUNT=0 ;;
+esac
+if [ "$PAD_COUNT" -gt 4 ]; then
+  warn "BENCH_PADS=$PAD_COUNT, but XInput has four slots and that is the most"
+  warn "Windows could ever feed - creating none rather than guessing."
+  PAD_COUNT=0
+fi
+
+if [ "$PAD_COUNT" -gt 0 ]; then
+  step "virtual gamepads"
   if [ ! -e /dev/uinput ]; then
-    warn "no /dev/uinput - the uinput module did not load, so there is no pad."
+    warn "no /dev/uinput - the uinput module did not load, so there are no pads."
     warn "the bench will still run, but joystick bindings will do nothing."
   else
     PAD_USER="$(cat "$BENCH/BENCH_USER" 2>/dev/null || echo frc)"
-    rm -f "$BENCH/padd.log"
-    su -s /bin/bash -c "setsid python3 $BENCH/padd.py --verbose </dev/null >$BENCH/padd.log 2>&1 &" "$PAD_USER"
-    # Wait for the NODE, not for a fixed number of milliseconds. The sim
+    READY="$BENCH/padd.ready"
+    # Deleted FIRST, and for the same reason the bus report is: an absent file
+    # means "unknown", and a leftover from a previous session must not be able to
+    # answer for this one. It is checked for the count as well as for existence,
+    # so a stale file from a two-pad session cannot pass a three-pad bring-up.
+    rm -f "$BENCH/padd.log" "$READY"
+    su -s /bin/bash -c "setsid python3 $BENCH/padd.py --pads $PAD_COUNT --ready-file $READY --verbose </dev/null >$BENCH/padd.log 2>&1 &" "$PAD_USER"
+    # Wait for the DEVICES, not for a fixed number of milliseconds. The sim
     # enumerates joysticks once, at startup, so "probably ready by now" is the
     # one thing this cannot afford to be.
+    #
+    # The daemon is the thing that knows, so it is the thing asked: it writes the
+    # ready file only after every one of its devices has a /dev/input/event node
+    # the kernel will answer for. Counting js* nodes here would be a guess by
+    # comparison - it cannot tell our devices from anything else that happens to
+    # be plugged in, and it is the wrong node besides, since GLFW (and so the
+    # Simulation GUI) reads event*, not js*.
     PAD_OK=0
-    for _ in $(seq 30); do
-      for j in /dev/input/js*; do
-        [ -e "$j" ] && PAD_OK=1
-      done
-      [ "$PAD_OK" = "1" ] && break
+    for _ in $(seq 150); do
+      [ "$(cat "$READY" 2>/dev/null)" = "$PAD_COUNT" ] && PAD_OK=1 && break
       sleep 0.1
     done
     if [ "$PAD_OK" = "1" ]; then
-      ok "virtual pad up, waiting for Windows on 127.0.0.1:9877"
+      # The daemon logged one line per pad naming its nodes; repeat them here so
+      # the operator sees which pad is which without opening the log.
+      grep -E '^   pad [0-9]' "$BENCH/padd.log" 2>/dev/null
+      ok "$PAD_COUNT virtual pad(s) up, waiting for Windows on 127.0.0.1:9877"
+      info "XInput slot N on Windows drives Joystick[N] in the sim"
     else
-      warn "padd.py created no joystick node - see $BENCH/padd.log"
+      warn "padd.py did not report $PAD_COUNT ready pad(s) - see $BENCH/padd.log"
       warn "the bench will still run, but joystick bindings will do nothing."
     fi
   fi
@@ -268,9 +326,17 @@ if [ "$JS_PRESENT" = "1" ]; then
   for d in /sys/class/input/js*; do
     [ -e "$d/device/name" ] && info "$(basename "$d"): $(cat "$d/device/name")"
   done
+elif [ "$PAD_COUNT" -gt 0 ]; then
+  # Asked for pads and got none. The section above has already said why in more
+  # detail; this is here so the device list does not read as if none were wanted.
+  warn "no joystick nodes, but $PAD_COUNT pad(s) were asked for - see $BENCH/padd.log"
 else
   info "no gamepad (optional)"
-  info "to use one:  run-bench.ps1 -Controller"
+  # NOT "run-bench.ps1 -Controller". That flag is a no-op kept only so older
+  # notes still run, so telling somebody to add it is telling them to do nothing
+  # and then wonder why. Pads are on by DEFAULT; the only way to reach here is to
+  # have turned them off.
+  info "pads are streamed in by default - this run passed -NoController"
 fi
 
 echo ""

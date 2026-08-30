@@ -146,21 +146,11 @@ function Get-BenchUsbDevices {
   return $out
 }
 
-function Test-BenchXInputPad {
+function Initialize-BenchXInput {
   <#
-    Which XInput slot holds a controller, or -1 if none does.
-
-    Asked on the Windows side BEFORE the bridge is started, so that "you have no
-    pad plugged in" can be said in the main console where the operator is looking,
-    rather than inside the bridge's own minimised window where nobody would see it.
-
-    XInput only, the same limit the bridge has: a DualSense, DualShock or 8BitDo
-    running in DirectInput mode is invisible here and reports as no pad.
-
-    A missing xinput1_4.dll throws rather than returning a code. It ships with
-    Windows 8 and later so that should not happen, but a throw here would abort a
-    launch that has nothing to do with controllers - so it is caught and reported
-    as "no pad", which is the truth from the caller's point of view.
+    Bring the XInput P/Invokes into the session. Separate from the two functions
+    below only so that both can call it and neither has to know whether the other
+    ran first - Add-Type refuses to redefine a type it has already compiled.
   #>
   if (-not ('Bench.XInputProbe' -as [type])) {
     Add-Type -Namespace Bench -Name XInputProbe -MemberDefinition @'
@@ -175,20 +165,111 @@ public struct PADSTATE {
   public short sThumbRX;
   public short sThumbRY;
 }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct VIBRATION {
+  public ushort wLeftMotorSpeed;
+  public ushort wRightMotorSpeed;
+}
 [System.Runtime.InteropServices.DllImport("xinput1_4.dll")]
 public static extern uint XInputGetState(uint dwUserIndex, out PADSTATE pState);
+[System.Runtime.InteropServices.DllImport("xinput1_4.dll")]
+public static extern uint XInputSetState(uint dwUserIndex, ref VIBRATION pVibration);
 '@
   }
-  for ($i = 0; $i -lt 4; $i++) {
-    $st = New-Object Bench.XInputProbe+PADSTATE
-    try {
+}
+
+function Get-BenchXInputSlots {
+  <#
+    Every XInput slot that holds a controller, as an array of 0..3, ascending.
+    Empty when there is none.
+
+    Asked on the Windows side BEFORE the bench comes up, because the number of
+    virtual pads padd.py has to create is decided from it and bench-up.sh is what
+    creates them. It is also why "you have no pad plugged in" gets said in the main
+    console where the operator is looking, rather than inside the bridge's own
+    minimised window where nobody would see it.
+
+    The SLOT NUMBERS matter, not just how many there are: pad index N is XInput
+    slot N the whole way down, so a gap in the slots is a real thing the caller has
+    to be able to see and report.
+
+    XInput only, the same limit the bridge has: a DualSense, DualShock or 8BitDo
+    running in DirectInput mode is invisible here and reports as no pad.
+
+    A missing xinput1_4.dll throws rather than returning a code. It ships with
+    Windows 8 and later so that should not happen, but a throw here would abort a
+    launch that has nothing to do with controllers - so it is caught and reported
+    as "no pads", which is the truth from the caller's point of view.
+  #>
+  $found = @()
+  try {
+    Initialize-BenchXInput
+    for ($i = 0; $i -lt 4; $i++) {
+      $st = New-Object Bench.XInputProbe+PADSTATE
       # 0 is ERROR_SUCCESS; an empty slot answers ERROR_DEVICE_NOT_CONNECTED.
-      if ([Bench.XInputProbe]::XInputGetState($i, [ref]$st) -eq 0) { return $i }
-    } catch {
-      return -1
+      if ([Bench.XInputProbe]::XInputGetState($i, [ref]$st) -eq 0) { $found += $i }
     }
+  } catch {
+    return @()
   }
-  return -1
+  # The comma stops PowerShell unrolling a one-element array into a bare int at
+  # the return, which would make the caller's .Count read as $null.
+  return ,$found
+}
+
+function Invoke-BenchPadIdentify {
+  <#
+    Buzz each pad in turn, saying which Joystick it will be.
+
+    With one pad the question does not arise. With four it is the whole game: the
+    slot numbers are invisible on the hardware - a wired Xbox pad has no quadrant
+    light and nothing on it says "I am slot 2" - so without this the only way to
+    find out which controller drives Joystick[1] is to enable the robot and push
+    something, on a bench where pushing something is 6 V on a real arm.
+
+    Rumble is the one channel that reaches the physical object in the student's
+    hands, so it is the one that can answer the question. A pad with no motors
+    (some third-party XInput controllers have none) simply stays quiet, which is
+    why the printed line matters as much as the buzz: between them the operator
+    gets the mapping either way.
+
+    Motors are stopped in a finally, and then every slot is stopped again
+    regardless - a pad left rumbling because something threw halfway through is
+    exactly the class of "left the hardware in a state" this bench does not do.
+  #>
+  param(
+    [int[]]$Slots,
+    [int]$Milliseconds = 450
+  )
+  if (-not $Slots -or $Slots.Count -lt 2) { return }
+  try {
+    Initialize-BenchXInput
+    $v = New-Object Bench.XInputProbe+VIBRATION
+    try {
+      foreach ($slot in $Slots) {
+        Write-Host "   buzzing the pad in XInput slot $slot  ->  Joystick[$slot]"
+        # Both motors, hard enough to feel through a hand but not the whole
+        # range: this is a signal, not a rumble effect.
+        $v.wLeftMotorSpeed = 40000
+        $v.wRightMotorSpeed = 40000
+        [void][Bench.XInputProbe]::XInputSetState($slot, [ref]$v)
+        Start-Sleep -Milliseconds $Milliseconds
+        $v.wLeftMotorSpeed = 0
+        $v.wRightMotorSpeed = 0
+        [void][Bench.XInputProbe]::XInputSetState($slot, [ref]$v)
+        Start-Sleep -Milliseconds 250
+      }
+    } finally {
+      $v.wLeftMotorSpeed = 0
+      $v.wRightMotorSpeed = 0
+      for ($i = 0; $i -lt 4; $i++) {
+        try { [void][Bench.XInputProbe]::XInputSetState($i, [ref]$v) } catch { }
+      }
+    }
+  } catch {
+    # Never fail a launch over an identification aid.
+    Write-Host "   [warn] could not buzz the pads ($($_.Exception.Message))" -ForegroundColor Yellow
+  }
 }
 
 function Test-BenchDeviceInDistro {

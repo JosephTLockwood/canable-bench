@@ -227,8 +227,10 @@ fi
 step "kernel modules for $K"
 PREBUILT="$BENCH_WIN/prebuilt/$K"
 # xpad is gone: it only ever existed to drive a physical pad forwarded over
-# usbipd, and the gamepad no longer crosses the USB boundary. joydev stays - it
-# is what presents padd.py's uinput device to the sim as /dev/input/js0.
+# usbipd, and the gamepads no longer cross the USB boundary. joydev stays, but
+# not for the sim's sake - GLFW reads /dev/input/event*, never js*, so evdev is
+# what libhalsim_gui actually needs. joydev is what creates the js* nodes that
+# jstest and bench-up.sh's device listing use to confirm a pad's shape by hand.
 NEEDED="slcan vcan vxcan gs_usb joydev"
 
 stage_from_prebuilt() {

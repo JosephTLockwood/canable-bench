@@ -22,6 +22,8 @@
     C:\path\to\canable-bench\run-bench.ps1 -Project C:\path\to\YourRobotProject
 
     -NoController      do not stream a gamepad into the sim
+    -Pads <n>          force n virtual pads (default: enough for what is plugged in)
+    -NoIdentify        do not buzz each pad to say which Joystick it is
     -SmokeTest         verify the rig, no GUI, no motion
     -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
@@ -63,6 +65,22 @@ param(
   # Opt OUT. Worth keeping: it makes a session with no pad completely silent, and
   # it is the switch to reach for if the bridge ever gets in the way.
   [switch]$NoController,
+  # How many virtual pads to create. 'auto' creates enough to reach the highest
+  # occupied XInput slot, and never fewer than one - see the controller section
+  # below for why the count is one past the highest slot rather than the number
+  # of pads found.
+  #
+  # Force it when the pads will arrive AFTER the bench is up. The Simulation GUI
+  # enumerates joysticks once, at startup, so a device that does not exist by then
+  # can never be used this session; -Pads 4 reserves all four, and a controller
+  # plugged into any slot later starts driving its joystick with nothing to
+  # restart. The cost is joysticks in the sim's list that nothing is holding, so
+  # it is opt-in rather than the default.
+  [string]$Pads = 'auto',
+  # Skip the buzz that says which physical pad became which Joystick. It only
+  # happens with two or more pads anyway; this is for a shared room, or a set of
+  # controllers with no rumble motors, where it would be noise either way.
+  [switch]$NoIdentify,
   [switch]$SmokeTest,
   # No Simulation GUI - and so no Enable either: the HAL control word is written
   # by libhalsim_gui and by nothing else, and halsim_ds_socket is a stub in this
@@ -113,6 +131,25 @@ foreach ($needed in @('build.gradle', 'gradlew.bat', 'vendordeps')) {
 
 if (-not (Get-Command usbipd -ErrorAction SilentlyContinue)) {
   Fail "usbipd not installed. Run $Bench\setup.ps1 first."
+}
+
+# -Pads is CHECKED here, at the top, and READ much further down. A typo in an
+# argument must not be allowed to cost an admin prompt and a USB attach first:
+# every other gate that can be decided from the command line alone is up here for
+# the same reason. What cannot move up is the look at which XInput slots are
+# occupied - that decides how many virtual pads bench-up.sh creates, and belongs
+# next to the bring-up that consumes it, not four steps earlier.
+#
+# 0 means "auto". NOT named $pads: PowerShell variable names are case-INSENSITIVE,
+# so $pads is the [string]$Pads parameter and assigning an int to it is a
+# terminating type error.
+$padForced = 0
+if ($Pads -ne 'auto') {
+  $parsedPads = 0
+  if (-not [int]::TryParse($Pads, [ref]$parsedPads) -or $parsedPads -lt 1 -or $parsedPads -gt 4) {
+    Fail "-Pads '$Pads' is not a number of pads. Use 'auto', or 1..4 - XInput has`n          four slots, so four is the most Windows can ever feed."
+  }
+  $padForced = $parsedPads
 }
 
 function Get-ProjectBusStrings([string]$repo) {
@@ -326,65 +363,146 @@ $RunId = [guid]::NewGuid().ToString('N')
 # place. NOT named $controller: PowerShell variable names are case-INSENSITIVE, so
 # that would be the same variable as the [switch]$Controller parameter and
 # assigning to it would be a terminating type error - the identical bug that
-# shipped here as $nogui and aborted every GUI launch.
+# shipped here as $nogui and aborted every GUI launch. Same rule for $padCount and
+# $padSlots below: neither may be spelled $pads, which is the [string]$Pads
+# parameter under a different capitalisation.
 $useController = (-not $NoController)
-$padFlag = '0'; if ($useController) { $padFlag = '1' }
-wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PAD=$padFlag /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
+
+# How many virtual pads bench-up.sh should create - decided HERE, before the
+# bring-up, because bench-up.sh is what creates them and only Windows can see
+# which XInput slots are occupied.
+#
+# The count is one past the HIGHEST occupied slot, not the number of pads found,
+# because pad index N is XInput slot N and stays that way for the session. That
+# is what keeps the mapping stable when a pad goes away mid-session: unplug the
+# controller driving Joystick[1] and Joystick[2] carries on being Joystick[2],
+# instead of every student above the gap silently sliding down one while they are
+# driving. The price is that a gap in the slots leaves a joystick in the middle
+# that nothing holds; it is reported rather than papered over.
+#
+# Never fewer than one, even with nothing plugged in. A pad that exists from
+# bring-up can be picked up the moment a controller appears in its slot, and one
+# that does not exist can never be used at all this session - the sim enumerates
+# joysticks once, at startup. This is also what the bench has always done: the
+# single-pad version created its device unconditionally too.
+$padSlots = @()
+$padCount = 0
+if ($useController) {
+  $padSlots = Get-BenchXInputSlots
+  if ($padForced -gt 0) {
+    $padCount = $padForced
+  } else {
+    $padCount = 1
+    if ($padSlots.Count -gt 0) { $padCount = $padSlots[$padSlots.Count - 1] + 1 }
+  }
+}
+wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PADS=$padCount /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
 if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
 
 # ------------------------------------------------------- controller bridge --
-# Here, and not earlier, because bench-up.sh has just created the virtual pad:
-# padd.py must be listening before anything connects to it, and the joystick node
+# Here, and not earlier, because bench-up.sh has just created the virtual pads:
+# padd.py must be listening before anything connects to it, and the joystick nodes
 # must exist before the sim enumerates - which it does once, at startup.
 #
-# The pad never leaves Windows. Windows reads it with XInput and streams the state
-# in; there is no usbipd bind, no admin prompt, no unplug/replug, and Steam and the
-# Xbox app keep working while the bench runs. That is why this is on by default and
-# why -NoController, not -Controller, is the flag worth having.
+# The pads never leave Windows. Windows reads them with XInput and streams the
+# state in; there is no usbipd bind, no admin prompt, no unplug/replug, and Steam
+# and the Xbox app keep working while the bench runs. That is why this is on by
+# default and why -NoController, not -Controller, is the flag worth having.
+#
+# One bridge process for all of them, on one socket, matching the one daemon on
+# the far side. Four bridges would isolate nothing - they would all die with the
+# same terminal - and would turn one teardown in the finally at the bottom of this
+# file into four that all have to succeed for the pads to be centred.
 if ($useController) {
-  Head "controller"
+  Head "controllers"
   if ($NoGui -or $SmokeTest) {
     # libhalsim_gui is the only extension that enumerates a joystick and pumps its
     # state into the HAL, and run-robot.sh drops it from HALSIM_EXTENSIONS whenever
-    # NOGUI=1. In these two modes the pad is not merely ignored - nothing ever
-    # reads it - so starting a bridge would burn a process to feed nobody. Note
+    # NOGUI=1. In these two modes the pads are not merely ignored - nothing ever
+    # reads them - so starting a bridge would burn a process to feed nobody. Note
     # this is NOT about enable state: joystick reads work fine on a disabled
     # robot; it is the GUI that is missing.
-    Warn "no Simulation GUI in this mode, so nothing would read the gamepad"
+    Warn "no Simulation GUI in this mode, so nothing would read a gamepad"
     Say  "skipping the controller bridge"
   } else {
-    # Ask BEFORE starting anything. The bridge exits with a perfectly good
-    # explanation when there is no pad, but it does so inside a minimised window
-    # that nobody reads - so the one case here that is not an error at all would
-    # have looked like a silent failure. Now it is a sentence, in the console the
-    # operator is already watching.
-    $padSlot = Test-BenchXInputPad
-    if ($padSlot -lt 0) {
-      Warn "no XInput controller found - running without one"
-      Say  "That is fine; the sim still runs. Plug an Xbox-compatible pad in and"
-      Say  "start again if you wanted one. A DualSense, DualShock or 8BitDo has to"
-      Say  "be switched into XInput mode before Windows will show it at all."
-      $bridge = $null
+    # Said BEFORE the bridge starts, and in THIS console. The bridge prints the
+    # same map, but it does so inside a minimised window that nobody reads - so
+    # the one thing an operator most needs to know, which physical pad is which
+    # joystick, would have been written where they were not looking.
+    if ($padSlots.Count -eq 0) {
+      Warn "no XInput controller found"
+      Say  "$padCount joystick(s) exist anyway and read neutral, so the sim runs"
+      Say  "either way - and a pad plugged in from now on picks up its joystick"
+      Say  "without a restart, provided it lands in the first $padCount XInput slot(s)."
+      Say  "A DualSense, DualShock or 8BitDo has to be switched into XInput mode"
+      Say  "before Windows will show it at all."
     } else {
-      # Start-Process -ArgumentList adds NO quoting, so the argument line is built
-      # here as ONE string with the script path explicitly quoted. A bench directory
-      # containing a space would otherwise arrive as two arguments, and powershell
-      # would report a script it cannot find - naming half a path.
-      $bridgeScript = Join-Path $Bench 'pad-bridge.ps1'
-      $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $bridgeScript + '"'
+      Ok "$($padSlots.Count) controller(s) on $padCount virtual pad(s)"
+      for ($padIdx = 0; $padIdx -lt $padCount; $padIdx++) {
+        if ($padSlots -contains $padIdx) {
+          Say "    Joystick[$padIdx]  <- XInput slot $padIdx"
+        } else {
+          Say "    Joystick[$padIdx]  <- XInput slot $padIdx   (nothing plugged in)"
+        }
+      }
+    }
+    # An empty slot BELOW an occupied one is a gap, and worth a sentence: the
+    # joystick in the middle is a real device a student can bind to and then watch
+    # do nothing. XInput fills slots from 0 upwards on connect, so a gap almost
+    # always means a pad was unplugged and another plugged in; replugging in order
+    # removes it.
+    #
+    # An empty slot ABOVE the last occupied one is a different thing entirely -
+    # that is -Pads reserving room on purpose - and must not be reported as a
+    # fault. Saying "slot 3 is empty below an occupied one" about a slot that is
+    # plainly above one is the kind of wrong that costs somebody ten minutes.
+    $padTop = -1
+    if ($padSlots.Count -gt 0) { $padTop = $padSlots[$padSlots.Count - 1] }
+    $padGap = @()
+    $padSpare = @()
+    for ($padIdx = 0; $padIdx -lt $padCount; $padIdx++) {
+      if ($padSlots -contains $padIdx) { continue }
+      if ($padIdx -lt $padTop) { $padGap += $padIdx } else { $padSpare += $padIdx }
+    }
+    if ($padGap.Count -gt 0) {
+      Warn "XInput slot(s) $($padGap -join ', ') are empty below an occupied one, so"
+      Warn "Joystick[$($padGap -join '], Joystick[')] will exist and do nothing."
+      Say  "Unplug and replug the pads so they fill the slots from 0 upwards if you"
+      Say  "want the joystick numbers to run without a hole."
+    }
+    if ($padSpare.Count -gt 0 -and $padSlots.Count -gt 0) {
+      Say "Joystick[$($padSpare -join '], Joystick[')] are held open for pads plugged"
+      Say "in later; they read neutral until something arrives in those slots."
+    }
+    # Buzz them, in order, so the mapping above reaches the person holding the
+    # pad and not only the person reading the screen. Two or more pads only -
+    # with one there is nothing to tell apart.
+    if (-not $NoIdentify) { Invoke-BenchPadIdentify -Slots $padSlots }
+
+    # Start-Process -ArgumentList adds NO quoting, so the argument line is built
+    # here as ONE string with the script path explicitly quoted. A bench directory
+    # containing a space would otherwise arrive as two arguments, and powershell
+    # would report a script it cannot find - naming half a path.
+    #
+    # -Pads is passed explicitly rather than left to the bridge's own 'auto'. Both
+    # sides have to agree on the count or padd.py drops the link, and there is no
+    # reason to have two separate probes of the XInput slots - taken seconds
+    # apart, across a bring-up, they could genuinely disagree if somebody plugged
+    # a pad in while the bus was coming up.
+    $bridgeScript = Join-Path $Bench 'pad-bridge.ps1'
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $bridgeScript + '" -Pads ' + $padCount
+    $bridge = $null
+    try {
+      $bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -PassThru -WindowStyle Minimized
+    } catch {
       $bridge = $null
-      try {
-        $bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -PassThru -WindowStyle Minimized
-      } catch {
-        $bridge = $null
-      }
-      if ($bridge) {
-        Ok "controller bridge started (pid $($bridge.Id)) - the pad stays on Windows"
-        Say "its window is minimised; it re-centres the pad when it stops"
-      } else {
-        Warn "could not start the controller bridge - continuing without it"
-        Warn "the sim will run, but joystick bindings will do nothing"
-      }
+    }
+    if ($bridge) {
+      Ok "controller bridge started (pid $($bridge.Id)) - the pads stay on Windows"
+      Say "its window is minimised; it re-centres every pad when it stops"
+    } else {
+      Warn "could not start the controller bridge - continuing without it"
+      Warn "the sim will run, but joystick bindings will do nothing"
     }
   }
 }
@@ -779,9 +897,11 @@ try {
   wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
 } finally {
   # Stopping the bridge is a SAFETY step, not tidying. Closing its socket is what
-  # re-centres the virtual pad: padd.py neutralises every axis and button the
-  # moment the connection drops. Without it a pad left mid-trigger would go on
-  # commanding arm.runFast() - 6 V - to a robot that is still enabled.
+  # re-centres the virtual pads: padd.py neutralises every axis and button on
+  # EVERY device the moment the connection drops. Without it a pad left
+  # mid-trigger would go on commanding arm.runFast() - 6 V - to a robot that is
+  # still enabled. One socket carries all the pads, so one close covers all of
+  # them; there is no per-pad teardown to get half right.
   #
   # A finally does not run on every Ctrl-C path, so this is not the only defence:
   # bench-up.sh kills a stale padd.py at the start of every session, and an
@@ -790,6 +910,6 @@ try {
     if (-not $bridge.HasExited) {
       Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
     }
-    Say "controller bridge stopped; the virtual pad is re-centred"
+    Say "controller bridge stopped; all $padCount virtual pad(s) re-centred"
   }
 }

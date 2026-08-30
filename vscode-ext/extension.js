@@ -96,10 +96,16 @@ function run(context, extraArgs, terminalName) {
 
 function activate(context) {
   context.subscriptions.push(
-    // No -Controller variant. A gamepad is streamed in by default now, and a
+    // No -Controller variant. Gamepads are streamed in by default now, and a
     // second near-identical entry in the palette was a choice nobody could make
     // usefully - the two differed only in whether the thing you already plugged
     // in would work. If there is no pad, run-bench.ps1 says so and carries on.
+    //
+    // No -Pads variant either, and for a sharper reason: the default already
+    // creates one virtual pad per controller that is plugged in. -Pads only
+    // exists for the session where the controllers have not arrived yet, which
+    // is a decision about the room rather than about the code, and it belongs in
+    // the terminal where whoever made it can see what they asked for.
     vscode.commands.registerCommand('canableBench.simulate', function () {
       run(context, [], 'CAN Simulate');
     }),
