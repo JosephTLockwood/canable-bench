@@ -6,3 +6,6 @@
 # prebuilt/<kernel>/*.ko is deliberately NOT ignored. Those stripped modules are
 # the whole reason a second machine with the same WSL kernel skips a 20-30 minute
 # kernel build, so they belong in the repository.
+
+# Left behind if padd.py is ever byte-compiled locally. Never wanted in the repo.
+__pycache__/

@@ -35,8 +35,40 @@ step() { echo ""; echo "== $*"; }
 
 # ---------------------------------------------------------------- natives ---
 fetch_natives() {
-  local vdj pver maven
-  vdj="$(ls "$PROJECT_WIN"/vendordeps/Phoenix6-*.json 2>/dev/null | head -1)"
+  local vdj pver maven vdn vdlist f v
+  # There must be exactly ONE Phoenix6 vendordep. This used to be `ls ... | head -1`,
+  # which took the alphabetically first of however many were there, and alphabetical
+  # order is not version order: '-' sorts before '.', so Phoenix6-26.50.0-alpha-1.json
+  # beats Phoenix6-26.50.0.json, and Phoenix6-25.4.0.json beats both. `ls` collation
+  # is locale-dependent besides, so it is not even a stable rule to reason about.
+  #
+  # Of the two places that resolve this glob, THIS is the one that must not guess.
+  # It chooses which version to download from CTRE and then writes
+  # $BENCH/hwnative/VERSION, the exact string run-robot.sh's drift gate compares
+  # against. That gate globs the same filenames through the same collation, so a
+  # wrong pick here does not trip it: the gate agrees with the mistake and reports a
+  # clean pass on natives that do not match the jar. Nor is this an install-time-only
+  # path - run-bench.ps1 runs `setup.sh --natives-only` on every single launch. So it
+  # stops, exactly as the gate stops, and as run-bench.ps1 stops on two shadow jars.
+  vdn=0; vdj=""; vdlist=""
+  for f in "$PROJECT_WIN"/vendordeps/Phoenix6-*.json; do
+    # nullglob is not set, and turning it on would change every other glob in this
+    # script, so a pattern matching nothing arrives as the literal pattern text.
+    # The -r test drops that, and counts only files we can really read.
+    [ -r "$f" ] || continue
+    vdn=$((vdn + 1)); vdj="$f"
+    v="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$f" 2>/dev/null)"
+    vdlist="$vdlist
+            $(basename "$f")   version ${v:-UNREADABLE}   $(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  done
+  if [ "$vdn" -gt 1 ]; then
+    die "more than one Phoenix6 vendordep in $PROJECT_WIN/vendordeps:$vdlist
+          Choosing between these by filename would decide on a coin flip which
+          natives get downloaded AND what goes into $BENCH/hwnative/VERSION, which
+          is the only thing run-robot.sh's drift gate has to compare against - so
+          the wrong choice would be confirmed downstream rather than caught.
+          Delete the stale one from your project's vendordeps/ and run again."
+  fi
   [ -n "$vdj" ] || die "no Phoenix6 vendordep found in $PROJECT_WIN/vendordeps"
   pver="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$vdj")" \
     || die "could not read version from $(basename "$vdj")"
@@ -194,7 +226,10 @@ fi
 # ---------------------------------------------------------------- modules ---
 step "kernel modules for $K"
 PREBUILT="$BENCH_WIN/prebuilt/$K"
-NEEDED="slcan vcan vxcan gs_usb xpad joydev"
+# xpad is gone: it only ever existed to drive a physical pad forwarded over
+# usbipd, and the gamepad no longer crosses the USB boundary. joydev stays - it
+# is what presents padd.py's uinput device to the sim as /dev/input/js0.
+NEEDED="slcan vcan vxcan gs_usb joydev"
 
 stage_from_prebuilt() {
   [ -d "$PREBUILT" ] || return 1
@@ -226,14 +261,13 @@ build_from_source() {
   zcat /proc/config.gz > .config || die "no /proc/config.gz"
   scripts/config --module CONFIG_CAN_SLCAN --module CONFIG_CAN_VCAN \
                  --module CONFIG_CAN_VXCAN --module CONFIG_CAN_GS_USB \
-                 --enable CONFIG_INPUT_JOYSTICK --module CONFIG_JOYSTICK_XPAD \
                  --module CONFIG_INPUT_JOYDEV --module CONFIG_INPUT_EVDEV
   make olddefconfig >/dev/null 2>&1
   [ "$(make kernelrelease 2>/dev/null | tail -1)" = "$K" ] \
     || die "kernelrelease mismatch - refusing to build modules that will not load"
   make -j"$(nproc)" >/dev/null 2>&1 || die "kernel build failed (see $src)"
   for p in drivers/net/can/slcan/slcan.ko drivers/net/can/vcan.ko drivers/net/can/vxcan.ko \
-           drivers/net/can/usb/gs_usb.ko drivers/input/joystick/xpad.ko drivers/input/joydev.ko; do
+           drivers/net/can/usb/gs_usb.ko drivers/input/joydev.ko; do
     [ -f "$p" ] && cp -f "$p" "$BENCH/modules/"
   done
   strip --strip-debug "$BENCH/modules"/*.ko 2>/dev/null
@@ -261,8 +295,8 @@ step "permissions"
 # sync-build.sh was retired when the harness stopped copying source into WSL.
 # An old copy left behind still runs, and would resurrect the hidden source tree.
 rm -f "$BENCH/sync-build.sh"
-cp -f "$BENCH_WIN/wsl/"*.sh "$BENCH/"
-sed -i 's/\r$//' "$BENCH"/*.sh
+cp -f "$BENCH_WIN/wsl/"*.sh "$BENCH_WIN/wsl/"*.py "$BENCH/"
+sed -i 's/\r$//' "$BENCH"/*.sh "$BENCH"/*.py
 chmod +x "$BENCH"/*.sh
 chown -R "$BENCH_USER":"$BENCH_USER" "$BENCH"
 ok "bench owned by $BENCH_USER"

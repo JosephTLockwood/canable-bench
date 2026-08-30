@@ -118,6 +118,7 @@ A pass looks like this, and the last two lines are the ones that matter:
       [ok]   JNI ABI parity PhoenixTools 205/205
       jar: /opt/bench/run/robot.jar (5319439 bytes, 2027-01-14 09:12)
    [phoenix] CANbus Connected: canivore
+   robot stayed up 25 s of its 25s window
    [ok]   PASS - Phoenix connected to canivore, not the simulator
    devices answering on the bus: 31
 ```
@@ -153,10 +154,52 @@ enable state, so a disabled robot reads telemetry fine and moves nothing.
 | `-Project <path>` | Work on that project instead of the current directory |
 | `-Controller` | Also hand the gamepad to the sim |
 | `-SmokeTest` | Verify the rig, no GUI, no motion |
-| `-NoGui` | Console only |
+| `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
 | `-BusName can1` | Force an interface name instead of auto-detecting |
 | `-RefreshNatives` | Re-extract the Linux JNI natives even if nothing changed |
+
+**`-NoGui` is not "the same run without a window".** Enable and OpMode selection
+live in the Simulation GUI and nowhere else — the HAL control word is written by
+`halsim_gui` and by no other code, and the DriverStation socket extension in this
+alpha binds no port at all
+([why](#why-there-is-no-driver-station-shortcut-checked-not-assumed)) — so there
+is no route from anywhere to enable a robot started this way. It comes up
+disabled and **stays disabled for the whole run**: it opens the CAN bus, serves
+Tuner X on 1250 and NetworkTables on 5810 and streams telemetry, but Phoenix
+gates motor output on the DriverStation enable state, so it reads and reports and
+drives nothing. That is what it is for — Tuner X sessions, reading a device, and
+machines where the GUI will not open. `-Controller` alongside it has nothing to
+drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
+its state into the HAL, and `-NoGui` does not load it, so the pad is never read
+at all.
+
+### From inside VS Code, without a terminal
+
+`setup.ps1` adds three commands to WPILib's VS Code, next to the ones you already
+use. Press **Ctrl+Shift+P** and type "CAN":
+
+| Command | What it does |
+|---|---|
+| `WPILib: CAN Simulate Robot Code` | Runs against the real hardware |
+| `WPILib: CAN Simulate Robot Code (with controller)` | ...and streams your Xbox pad in |
+| `WPILib: CAN Bench: Verify the rig (no GUI, no motion)` | The smoke test |
+
+Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
+nobody has to type a path, a bus name, `wsl`, or `usbipd`. **Ctrl-C in that
+terminal is the clean way to stop the robot** — see the note below on why that
+matters more than closing the window.
+
+WPILib ships VS Code in *portable* mode, which means its extensions live inside
+the WPILib install rather than your user profile. A new WPILib version is a new,
+empty extensions folder, so re-run this after upgrading:
+
+```powershell
+C:\path\to\canable-bench\install-vscode.ps1
+```
+
+Close VS Code first — it owns its extension list and will overwrite changes made
+underneath it.
 
 The robot runs with its working directory set to **your repo**, so `simgui.json`,
 `networktables.json` and `src/main/deploy` behave exactly as they do in a normal
@@ -174,41 +217,127 @@ If your project declares **more than one** CAN bus, the harness stops and asks
 you to pick with `-BusName`. One adapter serves one bus, and guessing would
 leave every device on the other bus dead while still looking like a clean start.
 
+### The one file here that moves a motor: `reference/BenchAuto.java`
+
+Everything else in the bench goes out of its way *not* to command motion, and
+`-SmokeTest` is built that way on purpose. That leaves the last few inches
+unproven: a smoke pass says Phoenix opened the real bus and that a device
+answered on it, which is not the same as saying a `Command` you scheduled became
+voltage at a motor.
+
+`reference/BenchAuto.java` is the one thing here that closes that gap, and the
+one thing here that will move a mechanism. Nothing loads it and no script
+installs it. To use it, copy it into your project as:
+
+```
+src/main/java/first/robot/opmode/BenchAuto.java
+```
+
+The 2027 framework registers `@Autonomous` classes that live in the same package
+as your `Robot` subclass or below it — `Robot` is in `first.robot`, so
+`first.robot.opmode` qualifies — so there is nothing to register by hand.
+Copying the file in is the whole install and deleting it is the whole uninstall.
+Rebuild (an ordinary `run-bench.ps1` does), and **MOVES ARM - Bench Test**
+appears in the OpMode list beside your own.
+
+It is written against *this* workshop project: it wants a `Robot` with a public
+`arm` field whose `runSlow()` and `stop()` return commands. On another project it
+is a template to adapt, not a drop-in — and a mismatch is an ordinary Windows
+build error (`the Windows build failed`), not a silent no-op.
+
+**What sets it off.** The **disabled → enabled edge**, and nothing else. About
+0.1 s after you press Enable it schedules `arm.runSlow()` — a hold at **3.0 V**
+on the Talon FX at CAN 31 — and 0.6 s later (30 loops at 50 Hz) it cancels that
+and schedules `arm.stop()`.
+
+Two things about that trigger are worth knowing, because neither is guessable:
+
+- **Picking it out of the list does nothing**, even if the robot is already
+  enabled. That is deliberate, and it is a fix rather than a given: on WPILib
+  2027 alpha-6 an OpMode's `periodic()` is registered at *selection* and is never
+  gated on enable state, so the obvious tick-counter version of this file burned
+  its whole window while still disabled — the test silently did nothing — and
+  fired 3 V with no button press at all if you switched to it while already
+  enabled. The file now arms in `start()`, which the framework calls only on the
+  transition. **If the copy in your project has no `start()` method, it is the
+  old version — replace it.**
+- **Every Enable runs it again.** One pulse per Enable, not one per selection,
+  because a fire-once latch would make every later Enable a silent no-op — the
+  framework keeps the same object across an enable/disable cycle, so re-running
+  would mean switching to another OpMode and back. This file exists to be re-run.
+  The price is that while this entry is selected, Enable *always* means 3 V.
+  **Select a different OpMode when you are done.**
+
+**Why that is sharper than it reads.** Enable is a cheap input. The cheapest
+other way to move this arm is a controller handed over to WSL and a trigger
+deliberately pulled — the `setJoystickAxis` route in [§5](#5-the-controller)
+needs no pad, but it needs you to write the code first — whereas this costs one
+click on the button whose entire job is to be clicked. The list entry leads with
+`MOVES ARM` for that reason: the entry next to it is a `My Auto` whose
+`periodic()` is empty, and in a dropdown the two would otherwise look identical.
+
+Four things to settle before you enable it:
+
+1. **Unload the mechanism and let it swing free** over its whole travel. 3 V is
+   not a nudge on a geared arm.
+2. **Nothing is watching the arm.** `runSlow()` is open-loop `VoltageOut` — no
+   position feedback in the loop and no soft limits. It pushes for 0.6 s and
+   stops wherever that left it.
+3. **`stop()` does not hold it there.** The Talon is configured `Coast` so the
+   arm is easy to move by hand, which also means gravity gets whatever the motor
+   just handed it. The hazard outlasts the 0.6 s, so put nothing underneath.
+4. **Give it real current.** The 1–2 A bench supply from [§2](#2-wire-it-up) is
+   sized for a device that boots and talks, not one that turns. A current-limited
+   supply sags when the 3 V goes on, and a browned-out Talon drops off the bus —
+   which looks exactly like a wiring fault and is not one.
+
+If all you want is confidence that the rig itself is healthy, you do not need
+this file at all. `-SmokeTest` answers that question without moving anything.
+
 ---
 
 ## 5. The controller
 
-A USB device belongs to one side at a time, so the pad has to be handed over.
+Plug an Xbox pad into Windows and add `-Controller`. That is the whole procedure.
 
 ```powershell
-C:\path\to\canable-bench\controller.ps1 status     # who has it right now
-C:\path\to\canable-bench\controller.ps1 wsl        # give it to the sim
-C:\path\to\canable-bench\controller.ps1 windows    # give it back to Windows
+C:\path\to\canable-bench\run-bench.ps1 -Controller
 ```
 
-`windows` fully restores it — Steam, games and the Xbox app see it again. The
-script prompts for admin only for the bind/unbind step and verifies the result,
-so you never need to open an admin terminal yourself.
+**The pad never leaves Windows.** It is not handed to Linux, so there is no admin
+prompt, no unplug/replug, and Steam and the Xbox app keep working while the bench
+runs. Windows reads the pad with XInput and streams its state over TCP to a small
+daemon in WSL, which replays it into a `uinput` device. Linux — and therefore the
+Simulation GUI — sees an ordinary wired Xbox 360 controller.
+
+That last part is deliberate rather than cosmetic. The virtual pad declares
+itself as `045e:028e` with the full `xpad` control set, which is the exact
+identity and layout SDL's controller database has a mapping for. The GUI applies
+that mapping, so the axes and buttons land where WPILib expects them for the same
+reason they do with a real pad: it cannot tell the difference.
+
+**In the GUI, drag the pad from *System Joysticks* onto *Joysticks[0]*** the
+first time, and leave **Map gamepad** ticked. The binding is saved in your
+project's `simgui-ds.json`.
 
 Two things to know:
 
-- **Xbox pads usually need an unplug/replug** the first time. Windows' Game
-  Input service holds them, and the driver swap only takes effect on
-  re-enumeration. The script tells you when this is the problem.
-- **Start the sim after the controller is attached.** The GUI enumerates
-  joysticks at startup, and WSL doesn't deliver hotplug events reliably, so a
-  pad plugged in mid-session won't appear.
+- **Start the bench before you expect the pad to appear.** The GUI enumerates
+  joysticks once, at startup. `-Controller` creates the virtual pad during
+  bring-up, before the robot launches, so it is always there in time — but a pad
+  plugged into Windows *after* the sim window opens still will not show up.
+- **Xbox pads only.** XInput does not see a DualSense, DualShock or 8BitDo
+  running in DirectInput mode. Most of those have a switch or a key combination
+  that puts them into XInput mode; there is no USB-passthrough fallback any more.
 
-**If you toggle often, dedicate a controller to the bench.** Each direction
-needs an admin prompt, so flipping a pad back and forth all day gets tiresome.
-Leave one cheap controller permanently bound to WSL and keep your main one on
-Windows — then `run-bench.ps1 -Controller` needs no elevation at all, because
-the bind already happened. This is the least painful arrangement for a shared
-workshop machine.
+If the bridge stops for any reason — you close its window, the pad is unplugged,
+the session ends — every axis and button is driven back to neutral immediately.
+That matters more than it sounds: `leftTrigger` is bound to `arm.runFast()` at
+6 V in the workshop project, and a link that simply stopped would leave the last
+value latched.
 
-The other alternative is `DriverStationSim.setJoystickAxis` /
-`setJoystickButton` to inject values in code — no USB forwarding, controller
-stays on Windows. More plumbing, but nothing to hand over.
+The alternative that needs no pad at all is `DriverStationSim.setJoystickAxis` /
+`setJoystickButton`, injecting values from your own code.
 
 ### Why there is no Driver Station shortcut (checked, not assumed)
 
@@ -226,8 +355,9 @@ on this bench rather than inferred:
    `ThisIsAHackDontCallThis()`, which has **zero call sites** in the library.
    Confirmed at runtime too: with the robot up and the extension reporting
    `Successfully loaded extension`, `ss -lunp` shows **no UDP 1110** and
-   `ss -ltnp` shows **no TCP 1740**. The only port the robot opens is 5810, for
-   NetworkTables. Waiting for the next alpha does not help — alpha-7 drops this
+   `ss -ltnp` shows **no TCP 1740**. No DriverStation port is opened at all: the
+   only ports this program listens on are 5810 for NetworkTables and 1250 for
+   Phoenix's own diagnostics server (section 6). Waiting for the next alpha does not help — alpha-7 drops this
    protocol entirely in favour of SystemCore's `mrclib`.
 
    If you want to check this yourself, the library on the bench matches allwpilib
@@ -282,21 +412,30 @@ disconnects; that is expected, not a fault.
 | Symptom | Cause and fix |
 |---|---|
 | `frames in 2s: 0` / `nothing is talking on <bus>` | Device unpowered, mis-wired, or unterminated. Check the status LED first — dark means no power. The software half of the rig is fine when you see this; do not go looking at natives. |
+| `could not write the bus report` / `has no line reading frames=` | The bench will not say "bench is up" when it cannot record what answered on the wire, because every later check of the bus reads that one file. The first message is a full or read-only WSL disk - check it with `wsl -d Ubuntu-24.04 -- df -h /`. The second means the file is there but nothing can parse it; `wsl -d Ubuntu-24.04 -- cat -A /opt/bench/bus-report` shows the padding or stray carriage return that did it. |
 | `the Windows build failed` | It is your project's own build. Fix it in the editor; the bench never sees code Gradle refused to compile. |
 | `no shadow jar in build\libs` | Run `.\gradlew.bat shadowJar` once. `-SkipBuild` cannot launch a jar that was never built. |
 | `cannot tell which one is yours` | Two `*-all.jar` files, usually after renaming the project folder. Delete `build\libs` and rebuild. |
+| `more than one Phoenix6 vendordep` | Two `Phoenix6-*.json` files in your project's `vendordeps/` — a hand-copied vendordep, or a merge that kept both sides. Nothing can tell which one your code is built against, so neither the natives download nor the version-drift check will guess. Delete the stale one and re-run. |
+| `could not read a "version" out of ...` | The Phoenix vendordep is not valid JSON, or has no `version` key. Without it nothing can confirm the hardware natives match your code, so the launch stops. Re-add the vendordep in VS Code. |
 | `build files changed since the natives were extracted` | Not an error. A vendordep or the GradleRIO version moved, so the Linux natives are being refreshed. Takes a few seconds. |
 | `gradle could not extract the linux natives` | Usually no network on a first run, or a vendordep version that does not exist. Re-run; `-RefreshNatives` forces a retry. |
 | `is NOT the pristine simulation build` | Something overwrote `/opt/bench/jni` with hardware libraries, which would make the ABI checks meaningless. `wsl -d Ubuntu-24.04 -- rm -rf /opt/bench/jni`, then re-run. |
 | `no CAN adapter visible in WSL` | Adapter still owned by Windows. `usbipd list`, then `usbipd attach --wsl --busid <n>`. |
 | `kernel changed underneath the bench` | WSL updated its kernel, so the modules no longer match. Re-run `setup.ps1`. |
 | `Phoenix reported 'sim'` | Hardware natives didn't load. Re-run `setup.ps1`; check `JNI ABI parity` in the output. |
+| `never printed 'CANbus Connected: <bus>'` | The robot ran its whole window and never opened a bus. Look for an exception in the full log; if the log simply stops partway through startup, this machine needs a longer window. Raise `$window` in `run-bench.ps1`; it bounds the robot only, so raising it costs nothing else. |
+| `the robot program never started` | `run-robot.sh` stopped before it launched java. The `[FAIL]` line above it says why, usually stale natives or a half-swapped overlay. |
+| `hit its ...s backstop` | Staging (the ~250 MB native copy) did not finish in time, so the robot was cut off rather than given its window. A slow or busy machine, not a broken robot. Re-run; if it repeats, give staging a bigger allowance in `run-bench.ps1`. |
 | `JNI ABI mismatch` | A Phoenix upgrade broke the drop-in assumption. **Stop and investigate** — do not work around it. |
-| `could not copy natives into ...` | Ownership clash from something running as the wrong user. `wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc /opt/bench`, then re-run. |
+| `could not copy natives into ...` / `cannot open the bench lock at ...` | Ownership clash from something running as the wrong user. `wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc /opt/bench`, then re-run. |
+| `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Close the other Simulation GUI window, or Ctrl-C its terminal, then retry. If there is no window — the terminal was closed and the process was orphaned — stop it from PowerShell with `wsl -d Ubuntu-24.04 -- kill <pid>` (the message prints the pid), or bluntly `wsl -d Ubuntu-24.04 -- pkill -f "[r]obot.jar"`. Do **not** type `kill <pid>` on its own: in PowerShell that is `Stop-Process` against a *Windows* pid. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
 | `hardware native missing: ...PhoenixTools...` | The CTRE tools archive didn't extract. Re-run `setup.ps1`; the harness refuses to launch half-swapped rather than run on a mixed library set. |
-| Controller not in the GUI | Attach it *before* launching, then restart the sim. `controller.ps1 status` shows who owns it. |
+| Controller not in the GUI | Drag it from *System Joysticks* onto *Joysticks[0]* and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run with `-Controller` and check its minimised window for an error. |
+| `no XInput controller found` | The pad is off, asleep, or in DirectInput mode. Press its Guide button to wake it; for a DualSense or 8BitDo, switch it to XInput mode. |
 | `Device busy (exported)` | Unplug and replug the controller, then retry. |
-| Motor won't move | The robot is disabled. Press **Enable** in the GUI. |
+| Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it. |
+| `SIGSEGV ... libhalsim_gui.so ... wpi::glass::Window::Display()` | You closed the **GUI window** rather than pressing Ctrl-C in the terminal. The faulting instruction is the first member access in that function, so the GUI called `Display()` on a window it had already freed: closing the window starts tearing the window list down while the robot's display loop is still walking it. A WPILib alpha race, not yours and not the bench's — but you can avoid it entirely. **Stop the robot with Ctrl-C in the terminal**, and close the window afterwards if it is still there. It is intermittent, it happens after the robot has stopped, and the `hs_err_pid*.log` it leaves in your project is empty (the JVM died too hard to write it); delete it. **See the safety note below** — a crash means no clean shutdown. |
 | `slcand failed` | Usually a race with `cdc_acm`. The script retries once; if it persists, replug the adapter. |
 
 Reclaim space after a from-source module build:
@@ -320,7 +459,9 @@ Worth understanding, because the failure modes are otherwise baffling.
 no `slcan`, no `gs_usb`, not even `vcan` — and **no joystick support**
 (`CONFIG_INPUT_JOYDEV` unset, no `CONFIG_JOYSTICK_XPAD`). So an adapter and a
 gamepad both enumerate and do nothing. We build `slcan`, `vcan`, `vxcan`,
-`gs_usb`, `xpad` and `joydev` against the running kernel.
+`gs_usb` and `joydev` against the running kernel. (`joydev` is still needed even
+though no physical pad is forwarded any more: it is what turns the bench's
+virtual `uinput` gamepad into the `/dev/input/js0` the Simulation GUI reads.)
 
 **WSL wipes those modules on every boot.** `/lib/modules` is an overlay rebuilt
 from a read-only lower layer each time the VM starts, so a `wsl --shutdown`
@@ -354,6 +495,14 @@ One thing that check cannot see: an artifact **re-published under the same versi
 string**, which alphas do. Gradle caches by coordinate, so nothing anywhere would
 notice. `-RefreshNatives` is the escape hatch; reach for it if a WPILib alpha is
 re-cut without the version moving.
+
+Gradle drops the libraries in `/opt/bench/deps/build` and `stage.sh` syncs them
+into `/opt/bench/jni`, leaving two byte-identical copies of the same 46 files. It
+deletes Gradle's once the sync has been verified and stamped — about 250 MB, and
+nothing reads it again. Only the *extracted* copy goes: the downloaded artifacts
+stay in that coordinate-keyed cache, so a later refresh re-extracts from local
+zips and never returns to the network. (As with the kernel tree earlier, this
+frees space inside the distro; the WSL virtual disk does not shrink on its own.)
 
 **GradleRIO loads the wrong Phoenix native.** For desktop simulation it extracts
 Phoenix's `*_Sim*` libraries, which route every device to a simulator regardless
@@ -396,6 +545,28 @@ rather than assumed — searching them for SocketCAN support:
 There is no SocketCAN code in the Windows build. A pure-Windows version of this
 rig is not a matter of effort — the code does not exist to call. Linux is doing
 the one job only it can do: being the CAN transport.
+
+### How to stop the robot, and what happens if it stops badly
+
+**Ctrl-C in the terminal.** That is the clean stop: the JVM runs its shutdown
+hooks, Phoenix commands neutral and closes the bus, and the harness's own cleanup
+runs after it. Closing the GUI window instead can race the window teardown against
+the display loop and take the JVM down with a `SIGSEGV` (see the troubleshooting
+row above).
+
+That distinction matters for more than tidiness. **A crash runs no shutdown
+hooks**, so Phoenix never commands neutral. What stops the motor then is the
+*device's own* control-frame timeout — a Phoenix 6 device needs a periodic signal
+from the robot program to stay enabled and disables its output when that signal
+stops. That is hardware doing the right thing rather than software, and with the
+workshop `Arm` configured `NeutralMode.Coast` it coasts to a stop rather than
+braking.
+
+So never use "close the window" as the way to stop something that is moving.
+Release the control or disable first, then stop, then close. It is also why the
+mechanism should be unloaded and free for any first test: on this rig the software
+is not the last line of defence, and once in a while it is not a line of defence
+at all.
 
 **Worth saying plainly:** a CANivore costs about $100 and is the supported,
 plug-in-and-go answer. This rig trades money for complexity. If the goal is
