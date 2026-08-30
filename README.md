@@ -98,3 +98,17 @@ OpMode logic, and Tuner X work. Details in [SETUP.md](SETUP.md#limits).
 A CANivore costs about $100 and is the supported, plug-in-and-go answer. This
 rig trades money for complexity — it is the free fallback or the second station,
 not necessarily the primary path for a student-facing workshop.
+
+## The prebuilt kernel modules
+
+`prebuilt/<kernel>/*.ko` are compiled from Microsoft's WSL2 kernel, which is
+**GPL-2.0**. They are committed here so that a second machine on the same WSL
+kernel skips a 20–30 minute build.
+
+The corresponding source is the `linux-msft-wsl-<version>` tag of
+[microsoft/WSL2-Linux-Kernel](https://github.com/microsoft/WSL2-Linux-Kernel) —
+the same tag `wsl/setup.sh` clones when it has to build them itself. Everything
+in `prebuilt/` can therefore be reproduced from publicly available source, with
+the config `setup.sh` applies (`CONFIG_CAN_SLCAN`, `CONFIG_CAN_VCAN`,
+`CONFIG_CAN_VXCAN`, `CONFIG_CAN_GS_USB`, `CONFIG_INPUT_JOYDEV`,
+`CONFIG_INPUT_EVDEV`).
