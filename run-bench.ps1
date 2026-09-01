@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Runs a WPILib robot project against real CTRE hardware over a CANable adapter.
 
@@ -25,6 +25,8 @@
     -Pads <n>          force n virtual pads (default: enough for what is plugged in)
     -NoIdentify        do not buzz each pad to say which Joystick it is
     -SmokeTest         verify the rig, no GUI, no motion
+    -TunerOnly         Tuner X and nothing else - no robot code, no Enable
+    -ArmMinutes <n>    how long -TunerOnly stays armed (default 30, 0 = no limit)
     -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
     -BusName <name>    force an interface name
@@ -39,6 +41,16 @@
   but Phoenix gates motor output on the enable state, so it reads and reports and
   drives nothing. Right for Tuner X work, for reading a device, and on a machine
   whose GUI will not open; wrong if you intend to move something.
+
+  -TunerOnly is the other end of that thought. It brings the bus up and starts
+  Phoenix's diagnostics server with NO robot program at all - nothing of yours is
+  built and nothing of yours runs - and holds the actuator enable itself, so
+  Tuner X's Control tab can drive a device with no Enable to press anywhere. It
+  holds that enable the same way the GUI's Enable button does - by writing the HAL
+  DriverStation control word - so it is the familiar behaviour with the robot
+  lifted off the top, not a new way to energise hardware. (Unmanaged.feedEnable
+  alone does NOT do it; see SETUP.md section 6 for the measurements.) It arms the
+  bus for 30 minutes and then stops on its own.
 
   Ctrl-C stops the robot. Tuner X connects to 127.0.0.1 while it runs.
   Run setup.ps1 once first.
@@ -82,6 +94,21 @@ param(
   # controllers with no rumble motors, where it would be noise either way.
   [switch]$NoIdentify,
   [switch]$SmokeTest,
+  # Tuner X with no robot program: bring the bus up, start Phoenix's diagnostics
+  # server, hold the actuator enable, and stop there. Nothing of the student's is
+  # built and nothing of it runs - the jar is on the classpath only because it is
+  # the copy of Phoenix and WPILib known to match the natives.
+  #
+  # It skips the Gradle build for the same reason it skips the GUI: there is no
+  # code of theirs in this mode to be out of date. That is not only a saved
+  # minute - it is what makes this the mode to reach for on the day the project
+  # will not compile and somebody still needs to turn a motor.
+  [switch]$TunerOnly,
+  # How long -TunerOnly keeps the bus armed before it exits on its own. A bench
+  # that arms itself and then waits for somebody to remember it is a different
+  # object from one that is being used, and the difference is not visible in the
+  # room. 0 disables the limit, loudly.
+  [int]$ArmMinutes = 30,
   # No Simulation GUI - and so no Enable either: the HAL control word is written
   # by libhalsim_gui and by nothing else, and halsim_ds_socket is a stub in this
   # alpha that binds no socket. Phoenix gates motor output on that enable state,
@@ -107,6 +134,22 @@ function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
 
 . (Join-Path $Bench 'lib\Usb.ps1')
+
+# Said here, before anything is attached or brought up, because both of these are
+# a person asking for two different runs at once and neither has a sensible
+# reading. -SmokeTest proves the rig and moves nothing; -TunerOnly arms the bus
+# and is for moving things. Picking one silently would be picking which of those
+# two the bench does, which is not a choice to make on somebody's behalf.
+if ($TunerOnly -and $SmokeTest) {
+  Fail "-TunerOnly and -SmokeTest ask for opposite runs: one arms the bus, the
+          other proves the rig without moving anything. Pick one."
+}
+if ($ArmMinutes -lt 0) {
+  Fail "-ArmMinutes $ArmMinutes is not a length of time. Use 0 for no limit."
+}
+if ($TunerOnly -and $NoGui) {
+  Warn "-NoGui with -TunerOnly does nothing: there is no GUI in this mode anyway."
+}
 
 if (-not $Project) { $Project = (Get-Location).Path }
 # -LiteralPath throughout. A directory containing [ or ] is a WILDCARD to every
@@ -356,9 +399,12 @@ $force = '0'; if ($RefreshNatives) { $force = '1' }
 # sleep/resume. A GUID is 32 hex characters, so unlike anything derived from a
 # path there is nothing in it that could escape the quotes it lands inside.
 $RunId = [guid]::NewGuid().ToString('N')
-# *.py as well as *.sh now: padd.py is the virtual gamepad daemon and lives
-# alongside the shell scripts. Copying only *.sh meant it never arrived, and the
-# failure would have been a pad that silently never appeared.
+# *.py and *.java as well as *.sh now: padd.py is the virtual gamepad daemon and
+# TunerServer.java is the -TunerOnly server, and both live alongside the shell
+# scripts. Copying only *.sh meant padd.py never arrived, and the failure would
+# have been a pad that silently never appeared. The CR strip covers all three:
+# javac is not troubled by CRLF the way a shebang is, but a file that arrives
+# byte-identical is one less difference to think about when something is wrong.
 # One derived value, used everywhere below, so the default lives in exactly one
 # place. NOT named $controller: PowerShell variable names are case-INSENSITIVE, so
 # that would be the same variable as the [switch]$Controller parameter and
@@ -366,7 +412,12 @@ $RunId = [guid]::NewGuid().ToString('N')
 # shipped here as $nogui and aborted every GUI launch. Same rule for $padCount and
 # $padSlots below: neither may be spelled $pads, which is the [string]$Pads
 # parameter under a different capitalisation.
-$useController = (-not $NoController)
+#
+# -TunerOnly takes the pads out too, and not merely because it has no use for
+# them: there is no HAL joystick in that mode for anything to read, so a bridge
+# would be a process feeding a socket that feeds virtual devices nothing opens.
+# The bring-up creates none, so there is nothing left behind either.
+$useController = (-not $NoController) -and (-not $TunerOnly)
 
 # How many virtual pads bench-up.sh should create - decided HERE, before the
 # bring-up, because bench-up.sh is what creates them and only Windows can see
@@ -396,7 +447,7 @@ if ($useController) {
     if ($padSlots.Count -gt 0) { $padCount = $padSlots[$padSlots.Count - 1] + 1 }
   }
 }
-wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PADS=$padCount /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
+wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py '$benchWsl'/*.java /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py /opt/bench/*.java && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PADS=$padCount /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
 if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
 
 # ------------------------------------------------------- controller bridge --
@@ -511,7 +562,14 @@ if ($useController) {
 # On WINDOWS, with the student's own Gradle and their own cache - the same build
 # they run from the editor. Gradle's up-to-date checking is the authority on
 # whether a rebuild is needed; we never guess from timestamps.
-if (-not $SkipBuild) {
+if ($TunerOnly) {
+  # Not a silent skip. Somebody who typed -TunerOnly out of habit after editing
+  # their code should be told, in the one sentence that matters, that the edit is
+  # not in this run - because in every other mode of this script it would be.
+  Head "no build"
+  Say "-TunerOnly runs no robot code, so there is nothing of yours to build."
+  Say "Your latest edits are NOT in this run. Nothing of yours runs in it at all."
+} elseif (-not $SkipBuild) {
   Head "building on Windows"
   # Without this, a missing wrapper throws CommandNotFoundException out of the try
   # below and the student gets a red .NET stack trace instead of a sentence.
@@ -539,12 +597,26 @@ if (-not $SkipBuild) {
 $libs = Join-Path $Project 'build\libs'
 $jars = @(Get-ChildItem -LiteralPath $libs -Filter '*-all.jar' -ErrorAction SilentlyContinue)
 if ($jars.Count -eq 0) {
+  if ($TunerOnly) {
+    Fail "no jar in build\libs to take Phoenix and WPILib from.`n          -TunerOnly runs no robot code, but it still needs a copy of the`n          libraries that matches the natives, and the jar you already build`n          is the one thing guaranteed to be it. An old jar will do.`n          Build one once:  .\gradlew.bat shadowJar"
+  }
   Fail "no shadow jar in build\libs.`n          Build it with:  .\gradlew.bat shadowJar"
 }
 if ($jars.Count -gt 1) {
   Warn "more than one shadow jar in build\libs:"
   foreach ($j in $jars) { Say "    $($j.Name)   $($j.LastWriteTime)" }
-  Fail "cannot tell which one is yours. Delete build\libs and rebuild."
+  # Fatal in every other mode, because there it decides which CODE runs and no
+  # answer can be guessed. Under -TunerOnly it decides nothing of the sort: the
+  # jar is a library bundle, none of it is executed, and both candidates carry the
+  # same Phoenix. Refusing here would strand the mode that is meant to still work
+  # when the project is in a state - which is the day you most want it.
+  if ($TunerOnly) {
+    $jars = @($jars | Sort-Object LastWriteTime -Descending)
+    Warn "-TunerOnly runs none of it, so taking the newest for its libraries:"
+    Say  "    $($jars[0].Name)"
+  } else {
+    Fail "cannot tell which one is yours. Delete build\libs and rebuild."
+  }
 }
 $jarWsl = ToWslPath $jars[0].FullName
 
@@ -817,7 +889,8 @@ if ($SmokeTest) {
 }
 
 # ------------------------------------------------------------------- run ----
-Head "launching robot on real hardware"
+if ($TunerOnly) { Head "starting the Tuner X server on real hardware" }
+else            { Head "launching robot on real hardware" }
 # The reality check that -SmokeTest does was, until now, only done by -SmokeTest.
 # A normal launch on a dead bus gave you a GUI, an Enable button, and a robot that
 # silently moves nothing - with the one clue two screens back in bench-up.sh's
@@ -849,7 +922,9 @@ if (-not $reportIsOurs) {
   Write-Host ""
   Warn "COULD NOT CONFIRM ANYTHING IS TALKING ON $BusName."
   Warn "bench-up.sh's bus report is missing, or describes another bring-up."
-  if ($NoGui) {
+  if ($TunerOnly) {
+    Warn "The server will start, but nothing has verified the wire this session."
+  } elseif ($NoGui) {
     Warn "The robot will start, but nothing has verified the wire this session."
   } else {
     Warn "The GUI will open, but nothing has verified the wire this session."
@@ -861,7 +936,9 @@ if (-not $reportIsOurs) {
   # Kept about the wire: under -NoGui two separate things stop a motor moving,
   # and this block is the one reporting on the bus. The enable half is said once,
   # at the launch banner, rather than twice in different words.
-  if ($NoGui) {
+  if ($TunerOnly) {
+    Warn "The server will start and open the bus, but Tuner X will list nothing."
+  } elseif ($NoGui) {
     Warn "The robot will start and open the bus, but nothing is there to answer."
   } else {
     Warn "The GUI will open and Enable will work, but no motor will move."
@@ -879,7 +956,20 @@ if (-not $reportIsOurs) {
 # nothing whatever about whether the GUI launch worked, which is worth
 # remembering the next time this file grows a check.
 $noguiFlag = '0'; if ($NoGui) { $noguiFlag = '1' }
-if ($NoGui) {
+if ($TunerOnly) {
+  # The last thing on the screen before a bus goes live, so it says the two
+  # things somebody standing at the bench has to know: nothing of theirs is
+  # deciding anything, and the motor is one Tuner X slider from moving.
+  Warn "-TunerOnly: the bus will be ARMED with no robot code watching it."
+  Say  "Nothing you wrote runs in this mode. Phoenix's enable is held by the"
+  Say  "bench itself, so Tuner X's Control tab can drive a device with no"
+  Say  "Enable to press. Unload the mechanism before you touch the slider."
+  if ($ArmMinutes -eq 0) {
+    Warn "-ArmMinutes 0: it stays armed until you stop it. Nothing will time out."
+  } else {
+    Say  "It disarms itself after $ArmMinutes minutes, or the moment you Ctrl-C."
+  }
+} elseif ($NoGui) {
   # Said here, at the launch, and not only in the help text. This is the last
   # thing on the screen before the program starts, and the person reading it may
   # otherwise sit waiting for a window that is never coming. Without
@@ -894,7 +984,15 @@ if ($NoGui) {
 }
 Say "Tuner X: 127.0.0.1"
 try {
-  wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+  if ($TunerOnly) {
+    # $BusName has already passed the whitelist above (letters, digits, dot, dash,
+    # underscore) on its way into bench-up.sh's own bash -c, so interpolating it
+    # here is the same risk as there, which is none. $ArmMinutes is [int] and
+    # cannot carry anything that would need quoting at all.
+    wsl.exe -d $Distro -- bash -c "TUNER=1 BENCH_BUS='$BusName' BENCH_TUNER_MINUTES=$ArmMinutes BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+  } else {
+    wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+  }
 } finally {
   # Stopping the bridge is a SAFETY step, not tidying. Closing its socket is what
   # re-centres the virtual pads: padd.py neutralises every axis and button on

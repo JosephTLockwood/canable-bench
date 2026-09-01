@@ -42,26 +42,45 @@ trap repair_ownership EXIT
 step "kernel modules"
 [ -d "$MODSTORE" ] || die "no module store at $MODSTORE - run setup first"
 
-# A WSL kernel update changes uname -r and silently invalidates every module we
-# built. Catch that here rather than as a confusing modprobe failure later.
-STAGED_VM="$(modinfo -F vermagic "$MODSTORE/slcan.ko" 2>/dev/null | awk '{print $1}')"
-if [ -n "$STAGED_VM" ] && [ "$STAGED_VM" != "$K" ]; then
-  echo ""
-  echo "   [FAIL] kernel changed underneath the bench."
-  echo "          modules built for : $STAGED_VM"
-  echo "          kernel running now: $K"
-  echo "          WSL updated its kernel. Re-run setup.ps1 to rebuild the modules."
-  exit 1
-fi
+# An EMPTY store is not a broken install - it is what setup.sh leaves behind on
+# a kernel that already ships slcan, vcan, gs_usb and joydev itself (Microsoft
+# turned them on in the 6.18 WSL kernel). There is then nothing to reinstall
+# after a boot, because nothing was ever added to the overlay.
+if ls "$MODSTORE"/*.ko >/dev/null 2>&1; then
+  # A WSL kernel update changes uname -r and silently invalidates every module we
+  # built. Catch that here rather than as a confusing modprobe failure later.
+  STAGED_VM="$(modinfo -F vermagic "$MODSTORE/slcan.ko" 2>/dev/null | awk '{print $1}')"
+  if [ -n "$STAGED_VM" ] && [ "$STAGED_VM" != "$K" ]; then
+    echo ""
+    echo "   [FAIL] kernel changed underneath the bench."
+    echo "          modules built for : $STAGED_VM"
+    echo "          kernel running now: $K"
+    echo "          WSL updated its kernel. Re-run setup.ps1."
+    echo ""
+    echo "          If the new kernel is 6.18 or later this gets SHORTER, not"
+    echo "          longer: those ship the drivers, so setup has nothing to build."
+    exit 1
+  fi
 
-install -d "$KDST/drivers/net/can/slcan" "$KDST/drivers/net/can/usb" \
-           "$KDST/drivers/input/joystick" >/dev/null 2>&1
-cp -f "$MODSTORE/slcan.ko"  "$KDST/drivers/net/can/slcan/"  2>/dev/null
-cp -f "$MODSTORE/vcan.ko"   "$KDST/drivers/net/can/"        2>/dev/null
-cp -f "$MODSTORE/vxcan.ko"  "$KDST/drivers/net/can/"        2>/dev/null
-cp -f "$MODSTORE/gs_usb.ko" "$KDST/drivers/net/can/usb/"    2>/dev/null
-cp -f "$MODSTORE/joydev.ko" "$KDST/drivers/input/"          2>/dev/null
-depmod -a
+  install -d "$KDST/drivers/net/can/slcan" "$KDST/drivers/net/can/usb" \
+             "$KDST/drivers/net/can/dev" "$KDST/drivers/input/joystick" >/dev/null 2>&1
+  cp -f "$MODSTORE/slcan.ko"   "$KDST/drivers/net/can/slcan/" 2>/dev/null
+  cp -f "$MODSTORE/vcan.ko"    "$KDST/drivers/net/can/"       2>/dev/null
+  # can-dev only exists in the store on a kernel whose own can-dev was built
+  # without CONFIG_CAN_RX_OFFLOAD - ours exports the can_rx_offload_* symbols
+  # gs_usb needs, and has to displace the stock one before gs_usb is loaded.
+  cp -f "$MODSTORE/can-dev.ko" "$KDST/drivers/net/can/dev/"   2>/dev/null
+  cp -f "$MODSTORE/gs_usb.ko"  "$KDST/drivers/net/can/usb/"   2>/dev/null
+  cp -f "$MODSTORE/joydev.ko"  "$KDST/drivers/input/"         2>/dev/null
+  depmod -a
+  if [ -r "$MODSTORE/can-dev.ko" ]; then
+    # Stock can-dev may already be resident from an earlier boot; the copy above
+    # changes the file on disk but not what is loaded.
+    rmmod can_dev 2>/dev/null
+  fi
+else
+  ok "kernel ships its own CAN and joystick drivers - nothing to install"
+fi
 # No xpad any more. It existed to drive a PHYSICAL pad forwarded over usbipd,
 # and the pads no longer cross the USB boundary at all - Windows reads them and
 # streams the state to padd.py, which replays it through uinput.
@@ -99,7 +118,24 @@ ip link del "$IFNAME" 2>/dev/null
 # Decide from the DRIVER, not from the presence of a can0 interface: `modprobe
 # gs_usb` succeeds whether or not any gs_usb hardware is attached, so keying off
 # the interface name would send an slcan adapter down the netlink path.
-modprobe gs_usb 2>/dev/null
+# NOT 2>/dev/null any more. This swallowed a real failure: on a 6.6 WSL kernel,
+# a gs_usb.ko built here calls can_rx_offload_* symbols that Microsoft's own
+# can-dev.ko does not export, so the load fails with eight "Unknown symbol"
+# lines - and the silence meant a candleLight adapter simply never appeared,
+# reported downstream as "no CAN adapter" with nothing pointing at the cause.
+if ! modprobe gs_usb 2>/tmp/bench-gs_usb.err; then
+  if grep -q 'can_rx_offload' /tmp/bench-gs_usb.err 2>/dev/null \
+     || dmesg 2>/dev/null | tail -40 | grep -q 'gs_usb: Unknown symbol can_rx_offload'; then
+    warn "gs_usb will not load on this kernel: its can-dev has no CONFIG_CAN_RX_OFFLOAD."
+    warn "candleLight/gs_usb adapters (1d50:606f) cannot work until that is fixed."
+    warn "Re-run setup.ps1 - it now builds a matching can-dev - or update WSL,"
+    warn "whose 6.18 kernel ships a gs_usb that loads."
+  else
+    warn "gs_usb did not load: $(tr -d '\n' < /tmp/bench-gs_usb.err 2>/dev/null)"
+  fi
+  warn "An slcan-firmware adapter (16d0:117e) is unaffected and still works."
+fi
+rm -f /tmp/bench-gs_usb.err
 GS_IF=""
 for n in /sys/bus/usb/drivers/gs_usb/*/net/*; do
   if [ -e "$n" ]; then GS_IF="$(basename "$n")"; break; fi
@@ -334,9 +370,12 @@ else
   info "no gamepad (optional)"
   # NOT "run-bench.ps1 -Controller". That flag is a no-op kept only so older
   # notes still run, so telling somebody to add it is telling them to do nothing
-  # and then wonder why. Pads are on by DEFAULT; the only way to reach here is to
-  # have turned them off.
-  info "pads are streamed in by default - this run passed -NoController"
+  # and then wonder why. Pads are on by DEFAULT, so something turned them off -
+  # and there are two somethings now, which is why this no longer names one. It
+  # used to say "this run passed -NoController", which became a small lie the day
+  # -TunerOnly started asking for no pads: that mode has no robot program and so
+  # nothing that could ever read a joystick.
+  info "pads are streamed in by default - this run asked for none"
 fi
 
 echo ""

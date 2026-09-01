@@ -231,7 +231,45 @@ PREBUILT="$BENCH_WIN/prebuilt/$K"
 # not for the sim's sake - GLFW reads /dev/input/event*, never js*, so evdev is
 # what libhalsim_gui actually needs. joydev is what creates the js* nodes that
 # jstest and bench-up.sh's device listing use to confirm a pad's shape by hand.
-NEEDED="slcan vcan vxcan gs_usb joydev"
+#
+# vxcan is gone too, and its absence is load-bearing rather than tidy-up. It was
+# never modprobed and no interface was ever made from it - but it is the ONE
+# module in this list that Microsoft's 6.18 kernel config does not enable, so
+# keeping it would have forced a 30-minute kernel build on the exact kernels
+# that otherwise need nothing at all.
+NEEDED="slcan vcan gs_usb joydev"
+
+# Which kernel config symbol supplies each of them.
+sym_for() {
+  case "$1" in
+    slcan)  echo CONFIG_CAN_SLCAN   ;;
+    vcan)   echo CONFIG_CAN_VCAN    ;;
+    gs_usb) echo CONFIG_CAN_GS_USB  ;;
+    joydev) echo CONFIG_INPUT_JOYDEV;;
+    *)      echo ""                 ;;
+  esac
+}
+
+kernel_ships_them() {
+  # Ask the RUNNING KERNEL'S OWN CONFIG, not /lib/modules. /lib/modules is an
+  # overlay that bench-up.sh copies our modules into on every bring-up, so on a
+  # machine that has run the bench once, looking for the files on disk finds our
+  # own work and reports a false "the kernel already has it". /proc/config.gz is
+  # baked into the kernel image and cannot be contaminated that way.
+  #
+  # This is the whole reason a modern WSL needs no build: Microsoft turned
+  # CONFIG_CAN_SLCAN, CONFIG_CAN_VCAN, CONFIG_CAN_GS_USB and CONFIG_INPUT_JOYDEV
+  # on in the 6.18 kernel (with CONFIG_CAN_RX_OFFLOAD, which is what gs_usb
+  # actually needs to load). Every 6.6 kernel has them off.
+  local m sym
+  [ -r /proc/config.gz ] || return 1
+  for m in $NEEDED; do
+    sym="$(sym_for "$m")"
+    [ -n "$sym" ] || return 1
+    zcat /proc/config.gz 2>/dev/null | grep -qE "^$sym=(m|y)\$" || return 1
+  done
+  return 0
+}
 
 stage_from_prebuilt() {
   [ -d "$PREBUILT" ] || return 1
@@ -261,14 +299,22 @@ build_from_source() {
   fi
   cd "$src" || die "cannot cd $src"
   zcat /proc/config.gz > .config || die "no /proc/config.gz"
+  # CONFIG_CAN_RX_OFFLOAD is not decoration. gs_usb.ko calls can_rx_offload_*,
+  # and those symbols live in can-dev.ko - which on a 6.6 WSL kernel is
+  # Microsoft's, built with the option OFF. Building gs_usb against a can-dev we
+  # do not also ship produces a module that compiles, installs, and then fails
+  # at load with eight "Unknown symbol can_rx_offload_*" lines in dmesg. So
+  # can-dev is built and staged alongside it, and bench-up.sh loads ours first.
   scripts/config --module CONFIG_CAN_SLCAN --module CONFIG_CAN_VCAN \
-                 --module CONFIG_CAN_VXCAN --module CONFIG_CAN_GS_USB \
+                 --module CONFIG_CAN_GS_USB --module CONFIG_CAN_DEV \
+                 --enable CONFIG_CAN_RX_OFFLOAD \
                  --module CONFIG_INPUT_JOYDEV --module CONFIG_INPUT_EVDEV
   make olddefconfig >/dev/null 2>&1
   [ "$(make kernelrelease 2>/dev/null | tail -1)" = "$K" ] \
     || die "kernelrelease mismatch - refusing to build modules that will not load"
   make -j"$(nproc)" >/dev/null 2>&1 || die "kernel build failed (see $src)"
-  for p in drivers/net/can/slcan/slcan.ko drivers/net/can/vcan.ko drivers/net/can/vxcan.ko \
+  for p in drivers/net/can/slcan/slcan.ko drivers/net/can/vcan.ko \
+           drivers/net/can/dev/can-dev.ko \
            drivers/net/can/usb/gs_usb.ko drivers/input/joydev.ko; do
     [ -f "$p" ] && cp -f "$p" "$BENCH/modules/"
   done
@@ -278,15 +324,38 @@ build_from_source() {
   info "kernel tree left at $src (12 GB) - safe to delete once modules are cached"
 }
 
-if stage_from_prebuilt; then
+if kernel_ships_them; then
+  # Nothing to stage, and nothing to keep in step with a kernel update either.
+  # Leave the store EMPTY rather than filling it: bench-up.sh treats an empty
+  # store as "use the kernel's own", and an empty directory cannot go stale the
+  # way a copied .ko does when WSL bumps its kernel underneath us.
+  rm -f "$BENCH/modules"/*.ko 2>/dev/null
+  ok "this kernel already has $NEEDED - nothing to build, nothing to install"
+elif stage_from_prebuilt; then
   ok "used prebuilt modules from repo (no kernel build needed)"
+  for m in $NEEDED; do
+    [ -r "$BENCH/modules/$m.ko" ] || die "missing module after staging: $m.ko"
+  done
+  ok "staged: $NEEDED"
 else
+  warn "this kernel ($K) has no CAN or joystick drivers and no prebuilt set here."
+  warn "Building them takes 20-30 minutes and ~12 GB. Before you do that:"
+  warn ""
+  warn "    wsl --update       (from Windows, then: wsl --shutdown)"
+  warn ""
+  warn "WSL 2.7.9 and later run a 6.18 kernel that ships all of these already,"
+  warn "which makes this build - and the prebuilt folder - unnecessary. Setting"
+  warn "BENCH_BUILD_MODULES=1 skips this notice and builds anyway."
+  if [ "${BENCH_BUILD_MODULES:-0}" != "1" ]; then
+    die "stopping rather than spending 30 minutes on something an update removes.
+          Update WSL and re-run, or re-run with BENCH_BUILD_MODULES=1 to build."
+  fi
   build_from_source
+  for m in $NEEDED; do
+    [ -r "$BENCH/modules/$m.ko" ] || die "missing module after staging: $m.ko"
+  done
+  ok "staged: $NEEDED"
 fi
-for m in $NEEDED; do
-  [ -r "$BENCH/modules/$m.ko" ] || die "missing module after staging: $m.ko"
-done
-ok "staged: $NEEDED"
 
 # ---------------------------------------------------------------- natives ---
 step "CTRE hardware natives"

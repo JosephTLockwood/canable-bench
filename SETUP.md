@@ -31,15 +31,16 @@ for you.
 | | |
 |---|---|
 | **64-bit Windows 10 (21H2+) or 11** | With virtualization enabled in BIOS/UEFI. On a laptop this is usually already on; on a desktop with a fresh BIOS it often is not. |
-| **The modern WSL, updated** | `wsl --version` must answer with a version number. If it prints usage instead, you have the old in-box WSL — run `wsl --update`. If WSL is missing entirely, `wsl --install` in an **admin** PowerShell, then **reboot**. |
+| **WSL, updated** | Run `wsl --update` before anything else — on 2.7.9+ the kernel already has the CAN and joystick drivers and setup has nothing to build. `wsl --version` must answer with a version number; if it prints usage you have the old in-box WSL. If WSL is missing entirely, `wsl --install` in an **admin** PowerShell, then **reboot**. |
 | **WPILib installed, and a project that builds** | Setup pins the Linux natives to the versions *your* project declares, so it needs one. `.\gradlew.bat build` should already work — the bench uses your existing Windows toolchain, it does not install a second one. |
 | **Administrator, once** | Two steps genuinely need it: installing usbipd-win, and claiming the CANable for WSL. You will see UAC prompts. Nothing else is elevated. |
 
 Also worth knowing before you start:
 
-- **~15 GB of free disk**, mostly the Ubuntu distro and a Gradle cache that
-  starts empty. If your WSL kernel has no prebuilt modules (see below), budget
-  **another 12 GB** for the one-time kernel build.
+- **~5 GB of free disk.** A finished install measures 3.4 GB inside WSL: about
+  1 GB of Ubuntu and JDK, 670 MB of Gradle cache, and 500 MB of CTRE and WPILib
+  Linux natives. (Only a kernel build, which you should not need — see below —
+  would add ~12 GB, temporarily.)
 - **Network access** to the Ubuntu archive, CTRE's maven, and Gradle's CDN. A
   school proxy that intercepts TLS is the single most common reason setup stops
   partway.
@@ -48,40 +49,41 @@ Also worth knowing before you start:
 
 ### Does the WSL version matter?
 
-The WSL *app* version only has to be modern enough to install a distro without
-prompting — anything from `wsl --update` is fine. The **kernel** version is the
-one that decides whether setup takes ten minutes or forty.
+It used to matter a great deal. On a current WSL it does not matter at all, and
+the fix is one command.
 
-WSL is missing the CAN and joystick drivers, so the bench supplies them as
-kernel modules — and a kernel module only loads into the exact kernel it was
-built against. This repository ships prebuilt ones:
+The bench needs four kernel modules — `slcan`, `vcan`, `gs_usb` and `joydev` —
+and a kernel module only loads into the exact kernel it was built against. **On
+a 6.18 WSL kernel all four are already there**, because Microsoft turned them on
+in that config:
 
 ```
-prebuilt/
-  6.6.87.2-microsoft-standard-WSL2/    slcan vcan vxcan gs_usb joydev
+CONFIG_CAN_SLCAN=m   CONFIG_CAN_VCAN=m   CONFIG_CAN_GS_USB=m
+CONFIG_INPUT_JOYDEV=m   CONFIG_CAN_RX_OFFLOAD=y
 ```
 
-Check what you have, and compare:
+Every 6.6 kernel has them off, which is why this repository carries a
+`prebuilt/` folder at all. So:
 
 ```powershell
-wsl -d Ubuntu-24.04 -- uname -r
+wsl --version                          # WSL 2.7.9+ ships a 6.18 kernel
+wsl -d Ubuntu-24.04 -- uname -r        # 6.18.x = nothing to build, ever
 ```
 
-- **It matches a folder above** — setup uses them and never opens a compiler.
-  About ten minutes, nearly all of it downloading.
-- **It doesn't** — setup builds them from Microsoft's kernel source. 20–30
-  minutes and ~12 GB, once. It then caches the result into
-  `prebuilt/<your-kernel>/`. **Commit that folder and push it**: every machine
-  after this one on the same kernel skips the build entirely, which is the whole
-  point of that directory being in the repository.
+| Your kernel | What setup does |
+|---|---|
+| **6.18.x** (WSL ≥ 2.7.9) | Loads the kernel's own drivers. No build, no prebuilt, no kernel version to keep in step. `gs_usb` adapters work properly here and only here. |
+| **6.6.87.2** | Uses `prebuilt/6.6.87.2-.../`. About ten minutes, nearly all of it downloading. |
+| **anything else** | Setup **stops** and tells you to run `wsl --update`, rather than spending 30 minutes and 12 GB building what an update makes unnecessary. `BENCH_BUILD_MODULES=1` overrides that if you genuinely cannot update. |
 
-Two consequences worth planning around:
+**So the answer to "what if a new machine has a slightly different version" is:
+run `wsl --update` first and the question stops existing.** Do that before
+`setup.ps1` and every machine takes the same short path, whatever it started on.
 
-1. **Set up your machines on the same WSL version.** A lab of identical images
-   pays the build cost once. Mixed versions pay it per kernel.
-2. **`wsl --update` later changes the kernel**, and the modules stop loading.
-   That is not a failure you have to debug — the bench says
-   `kernel changed underneath the bench`, and re-running `setup.ps1` fixes it.
+One consequence still worth knowing: **`wsl --update` on a machine already set
+up against 6.6 changes the kernel** and the staged modules stop matching. The
+bench says `kernel changed underneath the bench`; re-run `setup.ps1` and it gets
+*shorter*, because the new kernel needs nothing built.
 
 ### A note on running the scripts
 
@@ -187,16 +189,15 @@ Expect a few UAC prompts — those are the steps that genuinely need admin
 - extract WPILib's Linux JNI natives (the one thing a Windows build cannot make)
 - create a `frc` user and restart WSL
 
-**Time:** about 10 minutes if the bench's `prebuilt/` folder has modules for your WSL
-kernel. Most of that is one-off downloading: the Gradle distribution and every
-WPILib/CTRE `linuxx86-64` native, on a Linux-side Gradle cache that starts empty.
-That cost used to be paid on the first launch instead; setup absorbs it now so
-sessions start fast.
+**Time:** about 10 minutes, and it is 10 minutes of downloading rather than
+anything clever — the Gradle distribution and every WPILib/CTRE `linuxx86-64`
+native, into a Linux-side Gradle cache that starts empty. That cost used to be
+paid on the first launch; setup absorbs it now so sessions start fast.
 
-If there are no prebuilt modules for your kernel, setup also builds them from
-source — 20–30 minutes and ~12 GB of disk, once — then caches the result into the
-bench's own `prebuilt/<kernel>/` folder. Commit that and the next machine with
-the same WSL kernel skips the build entirely.
+Nothing in that 10 minutes is a kernel build. On a 6.18 kernel there is nothing
+to build; on 6.6.87.2 the modules are in `prebuilt/`; on any other kernel setup
+stops and points you at `wsl --update` instead of compiling for half an hour.
+See [Does the WSL version matter?](#does-the-wsl-version-matter).
 
 Verify without touching a motor:
 
@@ -252,6 +253,8 @@ enable state, so a disabled robot reads telemetry fine and moves nothing.
 | `-Pads 4` | Force four virtual pads, for controllers that arrive later |
 | `-NoIdentify` | Do not buzz each pad to say which `Joystick[]` it is |
 | `-SmokeTest` | Verify the rig, no GUI, no motion |
+| `-TunerOnly` | Tuner X only: no robot code, no GUI, and the bus armed. [Section 6](#6-tuner-x) |
+| `-ArmMinutes <n>` | How long `-TunerOnly` stays armed. Default 30; `0` removes the limit |
 | `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
 | `-BusName can1` | Force an interface name instead of auto-detecting |
@@ -266,8 +269,12 @@ is no route from anywhere to enable a robot started this way. It comes up
 disabled and **stays disabled for the whole run**: it opens the CAN bus, serves
 Tuner X on 1250 and NetworkTables on 5810 and streams telemetry, but Phoenix
 gates motor output on the DriverStation enable state, so it reads and reports and
-drives nothing. That is what it is for — Tuner X sessions, reading a device, and
-machines where the GUI will not open. A gamepad alongside it has nothing to
+drives nothing. That is what it is for — running *your code* with no window, and
+machines where the GUI will not open. **For Tuner X work, reach for `-TunerOnly`
+instead** ([section 6](#tuner-x-with-no-robot-code)): it
+runs no robot code at all and holds the enable itself, so the Control tab can
+actually drive something. `-NoGui` predates it and is the weaker answer to that
+particular question. A gamepad alongside it has nothing to
 drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
 its state into the HAL, and `-NoGui` does not load it, so the pads are never
 read at all.
@@ -280,6 +287,7 @@ use. Press **Ctrl+Shift+P** and type "CAN":
 | Command | What it does |
 |---|---|
 | `WPILib: CAN Simulate Robot Code` | Runs against the real hardware, gamepads included |
+| `WPILib: CAN Bench: Tuner X only (no robot code, bus armed)` | Tuner X with nothing of yours running — and the bus armed |
 | `WPILib: CAN Bench: Verify the rig (no GUI, no motion)` | The smoke test |
 
 Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
@@ -547,8 +555,76 @@ channel it uses against a roboRIO — and WSL2 forwards listening ports to Windo
 localhost. You get device configuration, self-test and firmware tools while your
 code is running, exactly as on a robot.
 
-It only exists while the robot program is running. Close the sim and Tuner X
-disconnects; that is expected, not a fault.
+It only exists while something the bench started is running. Close the sim and
+Tuner X disconnects; that is expected, not a fault.
+
+### Tuner X with no robot code
+
+```powershell
+C:\path\to\canable-bench\run-bench.ps1 -TunerOnly
+```
+
+This is the CANivore-on-a-desk workflow. Nothing of yours is built and nothing of
+yours runs: the bench brings the bus up, starts the diagnostics server, and holds
+the actuator enable itself, so **Tuner X's Control tab can drive a device with no
+Enable to press anywhere.** Ctrl-C stops it, and it stops itself after 30 minutes
+(`-ArmMinutes`).
+
+**Why that works, since it is the thing everyone assumes needs a Driver Station.**
+CTRE actuators switch their output off unless they keep receiving an enable
+signal — roughly every 100 ms. On a robot that comes from the Driver Station. On
+a CANivore bench it comes from Tuner X, whose built-in CANivore USB server calls
+`Unmanaged.feedEnable()` for you while Control is enabled. Here it comes from the
+bench writing the **HAL DriverStation control word** directly — the same word
+`libhalsim_gui`'s Enable button writes, which is why no GUI is needed to write it
+and why `-NoGui` can never enable anything.
+
+**`Unmanaged.feedEnable()` on its own is not enough, and it fails in the most
+misleading way available.** It is tempting to stop there, because Phoenix's
+`AutoFeedEnable` is a 100 Hz notifier whose entire body is
+`if (RobotState.isEnabled()) Unmanaged.feedEnable(...)` — which reads like proof
+that the two are the same act. They are not. Measured on this bench, against a
+Talon FX, with the HAL initialised:
+
+| What the bench does | `Unmanaged.getEnableState()` | `talon.getRobotEnable()` | Motor |
+|---|---|---|---|
+| `feedEnable()` only | `true` | **`Disabled`** | dead |
+| `+ DriverStationSim.setEnabled(true)` | `true` | **`Enabled`** | turns |
+
+So the local flag says `true` through an entire session in which the device is
+refusing. `AutoFeedEnable` is what the *Java* layer calls, not the whole of what
+reaches the wire: with the HAL up and its DriverStation saying disabled, the frame
+that goes out says disabled too. `-TunerOnly` therefore does both — writes the
+control word **and** feeds the unmanaged enable.
+
+One good consequence: because the enable it supplies *is* a Driver Station enable,
+an **FRC locked** device is fine here. (CTRE actuators become locked once they
+have been on a roboRIO CAN bus and then demand the Driver Station enable
+specifically. No factory default is needed for this mode.)
+
+**Verified end to end on real hardware**, no robot code and no GUI: Tuner X's
+Control tab driving a Talon FX at `deviceEnable=Enabled`, `motorV=1.5 V`,
+`vel=13.4 rot/s`, with the slider's value visible changing on the wire.
+
+**`-TunerOnly` needs a jar, but runs none of it.** It puts your project's shadow
+jar on the classpath as a *library bundle* — it is the copy of Phoenix and WPILib
+guaranteed to match the natives staged beside it — and launches
+`TunerServer.java` instead, compiled from source at launch. A **stale** jar is
+fine, which is the point: this is the mode that still works on the day your code
+will not compile and a motor needs turning. If there is no jar at all, build one
+once with `.\gradlew.bat shadowJar`.
+
+**What it does not do.** It never commands a motor. The only device it creates is
+a CANcoder — a sensor, with no output to command — and only because instantiating
+some CTRE device is what opens the bus and starts diagnostics. Every control
+request on the wire in this mode came from Tuner X.
+
+**The safety shape is different from every other mode, so read this once.** The
+bus is armed for the whole session with no robot code watching it and no Enable
+that anyone has to press. Treat it the way you would a CANivore bench: unload the
+mechanism first. What protects you is the enable's own 100 ms lease — Ctrl-C, a
+closed terminal, a killed process, `wsl --shutdown` or a JVM crash all take the
+output down within a tenth of a second, without needing any code of ours to run.
 
 ---
 
@@ -559,7 +635,8 @@ disconnects; that is expected, not a fault.
 | `running scripts is disabled on this system` | PowerShell's execution policy, on a bench downloaded as a ZIP rather than cloned. Either use the installer exe, or `Get-ChildItem -Recurse <bench> \| Unblock-File` and launch with `powershell -ExecutionPolicy Bypass -File ...`. |
 | "Windows protected your PC" on the installer | Expected. `canable-bench-setup.exe` is not code-signed. **More info** → **Run anyway**, or clone the repository and run `setup.ps1` instead. |
 | `this machine has the old in-box WSL` | Windows shipped a WSL that cannot install a distro without prompting for a username, and setup would hang on that prompt. `wsl --update`, reboot, re-run. |
-| Setup spends half an hour "building from source" | Your WSL kernel has no prebuilt modules. Expected once — and it caches the result into `prebuilt/<kernel>/`. **Commit and push that folder** so the next machine skips it. See [Does the WSL version matter?](#does-the-wsl-version-matter) |
+| `stopping rather than spending 30 minutes on something an update removes` | Your kernel has neither the drivers nor a prebuilt set here. Run `wsl --update` and `wsl --shutdown`, then re-run setup: a 6.18 kernel has all four built in. Only if you genuinely cannot update, re-run with `BENCH_BUILD_MODULES=1` to build them (30 min, 12 GB) — it caches into `prebuilt/<kernel>/`, so **commit and push that folder**. |
+| `gs_usb will not load on this kernel` | A candleLight adapter on a 6.6 kernel whose `can-dev` lacks `CONFIG_CAN_RX_OFFLOAD`. Re-run `setup.ps1` (it now builds a matching `can-dev`), or `wsl --update` to a 6.18 kernel where it works out of the box. slcan-firmware adapters are unaffected. |
 | `frames in 2s: 0` / `nothing is talking on <bus>` | Device unpowered, mis-wired, or unterminated. Check the status LED first — dark means no power. The software half of the rig is fine when you see this; do not go looking at natives. |
 | `could not write the bus report` / `has no line reading frames=` | The bench will not say "bench is up" when it cannot record what answered on the wire, because every later check of the bus reads that one file. The first message is a full or read-only WSL disk - check it with `wsl -d Ubuntu-24.04 -- df -h /`. The second means the file is there but nothing can parse it; `wsl -d Ubuntu-24.04 -- cat -A /opt/bench/bus-report` shows the padding or stray carriage return that did it. |
 | `the Windows build failed` | It is your project's own build. Fix it in the editor; the bench never sees code Gradle refused to compile. |
@@ -586,7 +663,11 @@ disconnects; that is expected, not a fault.
 | Two pads, and the bindings are swapped | Drag them onto the slots you want in *System Joysticks* — the device names carry the index (`canable-bench pad 0`, `… pad 1`). All the pads share one GUID, so a saved `simgui-ds.json` cannot always tell them apart, exactly as with two identical real Xbox pads. |
 | Pads did not buzz during bring-up | Only happens with two or more, and never with `-NoIdentify`. Some third-party XInput pads have no rumble motors; the printed `Joystick[N] <- XInput slot N` map says the same thing. |
 | `Device busy (exported)` | Unplug and replug the controller, then retry. |
-| Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it. |
+| Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it, or use `-TunerOnly` if what you actually want is Tuner X. |
+| Motor won't move under `-TunerOnly` | Ask the device rather than the bench — `unmanaged feed: true` in the banner is a **local flag** and says nothing about what the device believes. `DriverStation enabled: true` is the line that matters. If both are true and it still will not move, the usual cause is a **stale Tuner X session**: restarting the bench drops the diagnostics connection, and a Control tab left open from the previous run keeps its slider but commands nothing. Reconnect Tuner X to `127.0.0.1`, re-enable Control, and drag again. |
+| Tuner X shows the device but the Control tab does nothing | Same thing, nearly always. Watch the device's `mode` — if it reads `VoltageOut` while the output stays at 0, Tuner has latched a mode but is sending no live value, which is what a dead control session looks like. Reconnect. |
+| `no javac in ...` | `-TunerOnly` compiles `TunerServer.java` at launch, so it needs a JDK where the other modes need only a runtime. Re-run `setup.ps1`. |
+| `no jar in build\libs to take Phoenix and WPILib from` | `-TunerOnly` runs no robot code but still borrows Phoenix and WPILib from your shadow jar, because that is the copy known to match the natives. Any jar will do, however old: `.\gradlew.bat shadowJar` once. |
 | `SIGSEGV ... libhalsim_gui.so ... wpi::glass::Window::Display()` | You closed the **GUI window** rather than pressing Ctrl-C in the terminal. The faulting instruction is the first member access in that function, so the GUI called `Display()` on a window it had already freed: closing the window starts tearing the window list down while the robot's display loop is still walking it. A WPILib alpha race, not yours and not the bench's — but you can avoid it entirely. **Stop the robot with Ctrl-C in the terminal**, and close the window afterwards if it is still there. It is intermittent, it happens after the robot has stopped, and the `hs_err_pid*.log` it leaves in your project is empty (the JVM died too hard to write it); delete it. **See the safety note below** — a crash means no clean shutdown. |
 | `slcand failed` | Usually a race with `cdc_acm`. The script retries once; if it persists, replug the adapter. |
 
@@ -606,16 +687,30 @@ disk does not shrink on its own; use `wsl --manage Ubuntu-24.04 --resize` or
 
 Worth understanding, because the failure modes are otherwise baffling.
 
-**WSL's kernel is missing three things.** It ships the SocketCAN protocol stack
-(`CONFIG_CAN`, `CAN_RAW`, `CAN_DEV`) but **no CAN interface drivers at all** —
-no `slcan`, no `gs_usb`, not even `vcan` — and **no joystick support**
-(`CONFIG_INPUT_JOYDEV` unset, no `CONFIG_JOYSTICK_XPAD`). So an adapter and a
-gamepad both enumerate and do nothing. We build `slcan`, `vcan`, `vxcan`,
-`gs_usb` and `joydev` against the running kernel. (`evdev` is the one the sim
-needs: GLFW — which is what `libhalsim_gui` uses to read joysticks — scans
-`/dev/input` for `^event[0-9]+$` and has no `joydev` path at all. `joydev` is
-built anyway, because it is what creates the `/dev/input/js*` nodes that `jstest`
-and the bench's own device listing read.)
+**The 6.6 WSL kernel is missing three things.** It ships the SocketCAN protocol
+stack (`CONFIG_CAN`, `CAN_RAW`, `CAN_DEV`) but **no CAN interface drivers at
+all** — no `slcan`, no `gs_usb`, not even `vcan` — and **no joystick support**
+(`CONFIG_INPUT_JOYDEV` unset). So an adapter and a gamepad both enumerate and do
+nothing, and the bench has to supply `slcan`, `vcan`, `gs_usb` and `joydev`
+itself. (`evdev` is the one the sim needs: GLFW — which is what `libhalsim_gui`
+uses to read joysticks — scans `/dev/input` for `^event[0-9]+$` and has no
+`joydev` path at all. `joydev` is staged anyway, because it is what creates the
+`/dev/input/js*` nodes that `jstest` and the bench's own device listing read.)
+
+**Microsoft fixed this in the 6.18 kernel**, which enables all four plus a dozen
+other CAN adapters. Setup reads `/proc/config.gz` and, when the kernel already
+has them, stages nothing at all — so on a current WSL none of the machinery
+below runs. It reads the *config*, not `/lib/modules`, because on a machine that
+has run the bench once the overlay already contains the bench's own copies and
+looking at files on disk would answer its own question.
+
+**`gs_usb` is the exception that proves it.** On 6.6, `gs_usb.ko` calls
+`can_rx_offload_*` symbols that Microsoft's `can-dev.ko` — built without
+`CONFIG_CAN_RX_OFFLOAD` — does not export, so it fails to load with eight
+`Unknown symbol` lines. Setup now builds a matching `can-dev` alongside it and
+`bench-up.sh` loads that first; 6.18 sets `CONFIG_CAN_RX_OFFLOAD=y` and the
+problem does not arise. If you have a candleLight/gs_usb adapter (`1d50:606f`),
+a 6.18 kernel is the path of least resistance by some margin.
 
 **WSL wipes those modules on every boot.** `/lib/modules` is an overlay rebuilt
 from a read-only lower layer each time the VM starts, so a `wsl --shutdown`

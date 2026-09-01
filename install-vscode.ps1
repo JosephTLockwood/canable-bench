@@ -43,8 +43,6 @@ function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
 
 $ExtId      = 'canable-bench.canable-bench'
-$ExtVersion = '0.2.0'
-$ExtFolder  = "$ExtId-$ExtVersion"
 $Source     = Join-Path $Bench 'vscode-ext'
 
 Head "VS Code integration"
@@ -52,6 +50,16 @@ Head "VS Code integration"
 if (-not (Test-Path -LiteralPath $Source)) {
   Fail "no vscode-ext folder at $Source - the bench checkout is incomplete."
 }
+
+# The version comes from the extension's own package.json, never from a copy of
+# it kept here. A hardcoded one drifts silently at the next bump, and then the
+# folder name and the manifest entry both claim a version that the package.json
+# inside that very folder contradicts. VS Code resolves that disagreement by
+# ignoring the extension, which looks exactly like the install not having run.
+$ExtVersion = (ConvertFrom-Json -InputObject (
+                 Get-Content -LiteralPath (Join-Path $Source 'package.json') -Raw -Encoding UTF8)).version
+if (-not $ExtVersion) { Fail "vscode-ext\package.json has no version field." }
+$ExtFolder  = "$ExtId-$ExtVersion"
 if (-not (Test-Path -LiteralPath $WpilibRoot)) {
   Warn "no WPILib installation found at $WpilibRoot"
   Say  "Nothing to do. Run the bench from a terminal:  $Bench\run-bench.ps1"
@@ -94,6 +102,77 @@ if (@(Get-Process -Name 'Code' -ErrorAction SilentlyContinue).Count -gt 0) {
   exit 1
 }
 
+function Read-JsonEntries([string]$text) {
+  <#
+    Parse a JSON array into a PowerShell array you can actually count.
+
+    Windows PowerShell 5.1's ConvertFrom-Json writes an array to the pipeline
+    WITHOUT enumerating it, so `@(ConvertFrom-Json ...)` is a ONE-element array
+    holding the entire list, whatever the real entry count is. -InputObject does
+    not change that; nothing about how the call is written does. Only iterating
+    the result does. (PowerShell 6+ enumerates instead, and grew -NoEnumerate to
+    opt back out, so the foreach below is the one spelling correct on both.)
+
+    Getting this wrong does not throw. It silently treats the whole existing
+    extension list as a single entry, and the rewrite then nests it one level
+    deeper: a valid JSON document and a worthless manifest.
+
+    Callers wrap this in @(...), so it returns the items UNROLLED - a plain
+    `return $out`, not `return ,$out`. The comma form preserves the array as a
+    single pipeline object, which puts back exactly the one-element-array bug
+    this function exists to remove.
+  #>
+  $parsed = ConvertFrom-Json -InputObject $text
+  $out = @()
+  foreach ($item in $parsed) { $out += $item }
+  return $out
+}
+
+function Remove-StaleExtensionFolders([string]$extDir, [string]$keepFolder) {
+  # Delete every version of ours except the one the manifest now points at, so an
+  # upgrade cannot leave two folders both claiming the same commands. Only ever
+  # called AFTER a manifest write has been verified on disk - see the note in the
+  # install loop for why that order is not negotiable.
+  Get-ChildItem -LiteralPath $extDir -Directory -Filter "$ExtId-*" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne $keepFolder } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Clear-ObsoleteMarks([string]$extDir) {
+  <#
+    VS Code keeps a .obsolete map of extension folders it has decided to ignore
+    and delete when it next gets the chance. A folder named in there is skipped
+    even when it exists AND is correctly registered in extensions.json - so
+    reinstalling a version that was previously marked obsolete gets you an
+    extension that never loads and no message saying why.
+
+    Only our own keys are removed. Everything else in that file is some other
+    extension's pending removal and none of our business.
+  #>
+  $obs = Join-Path $extDir '.obsolete'
+  if (-not (Test-Path -LiteralPath $obs)) { return }
+  try {
+    $raw = Get-Content -LiteralPath $obs -Raw -Encoding UTF8
+    if (-not $raw -or -not $raw.Trim()) { return }
+    $map     = ConvertFrom-Json -InputObject $raw
+    $keep    = [ordered]@{}
+    $dropped = 0
+    foreach ($prop in $map.PSObject.Properties) {
+      if ($prop.Name -like "$ExtId-*") { $dropped++ } else { $keep[$prop.Name] = $prop.Value }
+    }
+    if ($dropped -eq 0) { return }
+    if ($keep.Count -eq 0) {
+      Remove-Item -LiteralPath $obs -Force
+    } else {
+      [IO.File]::WriteAllText($obs, (ConvertTo-Json -InputObject $keep -Depth 5 -Compress),
+                              (New-Object Text.UTF8Encoding($false)))
+    }
+  } catch {
+    Warn "could not clear .obsolete in $extDir"
+    Warn "  $($_.Exception.Message)"
+  }
+}
+
 function Update-ExtensionsManifest([string]$extDir, [string]$folderName, [bool]$remove) {
   <#
     Add or remove our entry in extensions.json.
@@ -118,12 +197,7 @@ function Update-ExtensionsManifest([string]$extDir, [string]$folderName, [bool]$
   try {
     Copy-Item -LiteralPath $manifest -Destination $backup -Force
     $raw = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
-    # -InputObject, NOT a pipeline. PowerShell 5.1's ConvertFrom-Json emits an
-    # array WITHOUT enumerating it, so `@($raw | ConvertFrom-Json)` yields one
-    # element - the whole array as a single object - and every entry downstream
-    # is then silently wrong. The count check at the end of this function caught
-    # exactly that during development, which is the reason it is there.
-    $entries = @(ConvertFrom-Json -InputObject $raw)
+    $entries = @(Read-JsonEntries $raw)
 
     # Drop any entry of ours, whatever version, so this is idempotent and so an
     # upgrade cannot leave two.
@@ -170,7 +244,7 @@ function Update-ExtensionsManifest([string]$extDir, [string]$folderName, [bool]$
 
     # Prove it still parses, and still holds everything it held before, before
     # letting the backup go.
-    $check = @(ConvertFrom-Json -InputObject (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8))
+    $check = @(Read-JsonEntries (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8))
     $expected = $kept.Count
     if ($check.Count -ne $expected) { throw "re-read gave $($check.Count) entries, expected $expected" }
     Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
@@ -193,14 +267,29 @@ foreach ($extDir in $extDirs) {
   $year = Split-Path (Split-Path (Split-Path (Split-Path $extDir -Parent) -Parent) -Parent) -Leaf
   $target = Join-Path $extDir $ExtFolder
 
-  # Clear out every version of ours first, so an upgrade cannot leave two folders
-  # both claiming the same commands.
-  Get-ChildItem -LiteralPath $extDir -Directory -Filter "$ExtId-*" -ErrorAction SilentlyContinue |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
-
+  # ORDER MATTERS HERE, and it is the opposite of the obvious one.
+  #
+  # This used to delete our old folders first, before touching the manifest. When
+  # the manifest update then failed and restored the file, the restored file
+  # still listed the version whose folder had just been deleted - an entry
+  # pointing at nothing. VS Code does not skip those quietly; it can take out
+  # extension loading for the entire install. That is how a run whose every
+  # message said "restored it unchanged" ended with Git and every other
+  # extension gone.
+  #
+  # So: write the new folder, register it, and only once the manifest is verified
+  # on disk delete the versions it no longer mentions. Every failure in between
+  # leaves the OLD folder and the OLD entry agreeing with each other - a working
+  # editor running a stale extension, which is the one outcome here that is never
+  # worse than having done nothing.
   if ($Uninstall) {
-    [void](Update-ExtensionsManifest $extDir $ExtFolder $true)
-    Ok "removed from WPILib $year"
+    if (Update-ExtensionsManifest $extDir $ExtFolder $true) {
+      Remove-StaleExtensionFolders $extDir $null
+      Ok "removed from WPILib $year"
+    } else {
+      Warn "could not update the extension list for WPILib $year - left as it was"
+      Say  "  Close VS Code completely and run this again."
+    }
     continue
   }
 
@@ -219,13 +308,19 @@ foreach ($extDir in $extDirs) {
     continue
   }
 
+  # Undo any standing "ignore this folder" mark before registering it, or the
+  # registration is honoured and the extension still never loads.
+  Clear-ObsoleteMarks $extDir
+
   $reg = Update-ExtensionsManifest $extDir $ExtFolder $false
   if ($reg) {
+    Remove-StaleExtensionFolders $extDir $ExtFolder
     Ok "installed and registered in WPILib $year"
   } else {
     Warn "files copied into WPILib $year, but the manifest was not updated"
-    Warn "VS Code may still find it by scanning; if the command does not appear,"
-    Warn "that is why."
+    Warn "whatever version was registered before is still registered and still"
+    Warn "on disk, so the editor is no worse off. Close VS Code completely and"
+    Warn "run this again."
   }
   $installed++
 }
@@ -241,6 +336,7 @@ if ($installed -eq 0) {
 Ok "restart VS Code, then: Ctrl+Shift+P"
 Say ""
 Say "    WPILib: CAN Simulate Robot Code                        run on real hardware"
+Say "    WPILib: CAN Bench: Tuner X only (no robot code...)      Tuner X, bus armed"
 Say "    WPILib: CAN Bench: Verify the rig (no GUI, no motion)   the smoke test"
 Say ""
 Say "Ctrl-C in that terminal is the clean way to stop the robot."

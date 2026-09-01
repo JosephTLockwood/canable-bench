@@ -109,6 +109,22 @@ function activate(context) {
     vscode.commands.registerCommand('canableBench.simulate', function () {
       run(context, [], 'CAN Simulate');
     }),
+    // Tuner X with no robot program. It is a separate entry rather than a prompt
+    // on the first one because it is a different job, not a different setting:
+    // nothing of yours is built, nothing of yours runs, and the bus comes up
+    // ARMED so that Tuner X's Control tab can drive a device with no Enable
+    // anywhere to press. The title says "bus armed" for that reason - a palette
+    // entry is the last thing read before this happens, and the arming is the
+    // part that has to survive being skim-read.
+    //
+    // -ArmMinutes is deliberately not offered here. The default is 30 minutes
+    // and the only reason to change it is to make it longer or unlimited, which
+    // is a decision about how long a live bus sits unattended in a room - not
+    // one to make from a command palette with no context on screen. The terminal
+    // takes the flag for anyone who really wants it.
+    vscode.commands.registerCommand('canableBench.tunerOnly', function () {
+      run(context, ['-TunerOnly'], 'CAN Bench Tuner X');
+    }),
     vscode.commands.registerCommand('canableBench.smokeTest', function () {
       run(context, ['-SmokeTest'], 'CAN Bench smoke test');
     })

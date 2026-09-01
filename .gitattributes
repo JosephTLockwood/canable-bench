@@ -16,3 +16,8 @@
 
 # padd.py is copied into WSL and run there. Same CRLF trap as the shell scripts.
 *.py  text eol=lf
+
+# TunerServer.java is copied into WSL and compiled there at launch. javac does
+# not mind CRLF the way a shebang does, but a file that arrives byte-identical is
+# one fewer difference to think about when something is wrong.
+*.java text eol=lf

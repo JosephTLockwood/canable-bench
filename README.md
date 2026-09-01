@@ -23,6 +23,17 @@ C:\path\to\canable-bench\run-bench.ps1    # every session
 Then pick an OpMode in the GUI, press **Enable**, and your code drives the real
 device. Point Tuner X at `127.0.0.1` while it runs.
 
+Or skip the robot entirely — the CANivore-on-a-desk workflow:
+
+```powershell
+C:\path\to\canable-bench\run-bench.ps1 -TunerOnly
+```
+
+No build, no GUI, no code of yours running: just the bus, Phoenix's diagnostics
+server, and the actuator enable held by the bench, so **Tuner X's Control tab
+drives a device with no Enable to press anywhere**. It arms the bus for 30
+minutes and then stops on its own.
+
 **New computer? Read [SETUP.md](SETUP.md)** — wiring, prerequisites,
 troubleshooting, and what the harness is doing under the hood.
 
@@ -35,6 +46,7 @@ than the current directory.
 |---|---|
 | `setup.ps1` | One-time machine setup. Idempotent. |
 | `run-bench.ps1` | Build on Windows, then run against hardware. |
+| `run-bench.ps1 -TunerOnly` | Tuner X and nothing else: no robot code, no Enable. |
 | `run-bench.ps1 -SmokeTest` | Verify the rig. No GUI, no motion. |
 | `run-bench.ps1 -NoController` | Skip the gamepads. They are streamed in by default. |
 | `run-bench.ps1 -Pads 4` | Reserve four joysticks for pads plugged in later. |
@@ -57,7 +69,10 @@ wsl/
   setup.sh         packages, kernel modules, CTRE hardware natives
   bench-up.sh      reinstalls modules, brings up the bus, reports what answered
   stage.sh         installs the Windows-built jar; refreshes Linux natives
-  run-robot.sh     overlays hardware natives and launches the jar
+  run-robot.sh     overlays hardware natives and launches the jar - or, with
+                   TUNER=1, TunerServer.java instead of it
+  TunerServer.java -TunerOnly: diagnostics server + the enable, no robot code.
+                   Compiled at launch, straight from source
   padd.py          virtual gamepads: uinput devices fed by pad-bridge.ps1
 prebuilt/<kernel>/ stripped kernel modules, so most machines skip the build
 reference/
@@ -99,9 +114,9 @@ run/       robot.jar, copied from your Windows build
    always do; only `build/libs/*-all.jar` crosses over. The shadow jar contains
    no native code at all, so it runs unchanged on either side — a Windows-built
    and a WSL-built jar are byte-for-byte identical, entry by entry.
-2. **A real CAN interface.** WSL's kernel has the SocketCAN stack but no
-   interface drivers and no joystick support, so `slcan` and `joydev` are built
-   against the running kernel — and reinstalled on every boot, because
+2. **A real CAN interface.** A 6.18 WSL kernel has `slcan` and `joydev` already;
+   a 6.6 one has the SocketCAN stack but no interface drivers and no joystick
+   support, so the bench supplies them and reinstalls them on every boot, because
    WSL rebuilds `/lib/modules` as a fresh overlay each time. The interface is
    **named after whatever bus string your code already uses**, so your source is
    never rewritten and nobody needs to know a bus name.
@@ -110,8 +125,18 @@ run/       robot.jar, copied from your Windows build
    that cannot exist. The hardware builds ship in the same vendordep and are
    ABI-identical; `run-robot.sh` re-verifies that parity — for both Phoenix6 and
    PhoenixTools — on every launch.
-4. **An enabled DriverStation.** Reads work while disabled. Motor output does
-   not.
+4. **A live enable signal.** CTRE actuators switch their output off unless
+   something keeps feeding them one, so reads work while disabled and motor
+   output does not. What the devices actually key on is the **HAL
+   DriverStation control word** — the thing `libhalsim_gui`'s Enable button
+   writes, and the reason `-NoGui` can never enable anything. `-TunerOnly`
+   writes that same word directly, with no GUI and no button, which is why
+   Tuner X can drive a device there with no Enable in sight.
+
+   `Unmanaged.feedEnable()` alone is **not** enough, however much it looks like
+   it should be — measured on this bench, it leaves `getEnableState() == true`
+   while the Talon still reports `robotEnable = Disabled` and refuses to move.
+   [SETUP.md §6](SETUP.md#tuner-x-with-no-robot-code) has the numbers.
 
 ## Before you rely on this
 
@@ -124,16 +149,31 @@ A CANivore costs about $100 and is the supported, plug-in-and-go answer. This
 rig trades money for complexity — it is the free fallback or the second station,
 not necessarily the primary path for a student-facing workshop.
 
+## Run `wsl --update` first
+
+The bench needs `slcan`, `vcan`, `gs_usb` and `joydev`, and **Microsoft's 6.18
+WSL kernel ships all four** (`CONFIG_CAN_SLCAN=m`, `CONFIG_CAN_VCAN=m`,
+`CONFIG_CAN_GS_USB=m`, `CONFIG_INPUT_JOYDEV=m`, `CONFIG_CAN_RX_OFFLOAD=y`).
+Every 6.6 kernel has them off.
+
+So on WSL 2.7.9 or later there is no kernel build, no `prebuilt/` lookup, and no
+kernel version to keep anything in step with — setup reads `/proc/config.gz`,
+sees the drivers are there, and stages nothing. `gs_usb` adapters also only work
+properly on 6.18. **Update before you set a machine up** and the whole
+version-matching question disappears.
+
 ## The prebuilt kernel modules
 
-`prebuilt/<kernel>/*.ko` are compiled from Microsoft's WSL2 kernel, which is
-**GPL-2.0**. They are committed here so that a second machine on the same WSL
-kernel skips a 20–30 minute build.
+For the 6.6 kernels that need them. `prebuilt/<kernel>/*.ko` are compiled from
+Microsoft's WSL2 kernel, which is **GPL-2.0**, and committed so a second machine
+on the same kernel skips a 20–30 minute build. On a kernel with neither the
+drivers nor a prebuilt set, setup **stops and tells you to update** rather than
+starting that build; `BENCH_BUILD_MODULES=1` overrides it.
 
 The corresponding source is the `linux-msft-wsl-<version>` tag of
 [microsoft/WSL2-Linux-Kernel](https://github.com/microsoft/WSL2-Linux-Kernel) —
 the same tag `wsl/setup.sh` clones when it has to build them itself. Everything
 in `prebuilt/` can therefore be reproduced from publicly available source, with
 the config `setup.sh` applies (`CONFIG_CAN_SLCAN`, `CONFIG_CAN_VCAN`,
-`CONFIG_CAN_VXCAN`, `CONFIG_CAN_GS_USB`, `CONFIG_INPUT_JOYDEV`,
-`CONFIG_INPUT_EVDEV`).
+`CONFIG_CAN_GS_USB`, `CONFIG_CAN_DEV`, `CONFIG_CAN_RX_OFFLOAD`,
+`CONFIG_INPUT_JOYDEV`, `CONFIG_INPUT_EVDEV`).

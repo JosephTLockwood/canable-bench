@@ -19,6 +19,17 @@ LIB="${LIB:-$BENCH/hwlib}"      # what we build and hand to java.library.path
 HWSRC="${HWSRC:-$BENCH/hwnative}"
 JAR="${JAR:-$BENCH/run/robot.jar}"
 NOGUI="${NOGUI:-0}"
+# TUNER=1 launches TunerServer.java instead of the robot jar: a Phoenix
+# diagnostics server and an enable signal, and no robot code at all. Everything
+# above the launch - the version drift gate, the SocketCAN identity test, the ABI
+# parity check, the session lock, the overlay and its verification - is the same
+# work in both modes, and deliberately so. A mode that arms a bus with nothing
+# watching it is the LAST place to start trusting an unverified library set.
+TUNER="${TUNER:-0}"
+# Which bus the server opens, and how long it stays armed. Both come from
+# run-bench.ps1, which has already resolved the name out of the project's source.
+TUNER_BUS="${BENCH_BUS:-}"
+TUNER_MINUTES="${BENCH_TUNER_MINUTES:-30}"
 # The robot runs with its working directory set to the student's own repo on the
 # Windows side, so simgui layout, networktables.json and src/main/deploy resolve
 # exactly as they do for a normal desktop simulation. Falls back to the bench.
@@ -33,6 +44,27 @@ JH="$(cat $BENCH/JAVA_HOME 2>/dev/null)"
 [ -x "${JH:-}/bin/java" ] || JH=/opt/jdk25
 [ -x "$JH/bin/java" ] || JH="$(dirname "$(dirname "$(readlink -f "$(command -v java 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" 2>/dev/null)"
 [ -x "${JH:-}/bin/java" ] || die "no JDK found - run setup.ps1"
+# The tuner server is a single-file SOURCE program - the JDK compiles it in
+# memory at launch - so this mode needs a compiler where the robot mode needs
+# only a runtime. Checked here rather than discovered at the exec, because
+# `java Foo.java` on a JRE fails with a message about the file rather than about
+# the missing compiler.
+if [ "$TUNER" = "1" ] && [ ! -x "$JH/bin/javac" ]; then
+  die "no javac in $JH - the Tuner X server is compiled at launch and this
+          looks like a JRE rather than a JDK. Re-run setup.ps1."
+fi
+if [ "$TUNER" = "1" ] && [ -z "$TUNER_BUS" ]; then
+  die "TUNER=1 with no BENCH_BUS - nothing said which bus to open.
+          Launch this through run-bench.ps1 -TunerOnly, which resolves the name
+          out of your own source."
+fi
+if [ "$TUNER" = "1" ]; then
+  case "$TUNER_MINUTES" in
+    ''|*[!0-9]*)
+      die "BENCH_TUNER_MINUTES='$TUNER_MINUTES' is not a whole number of minutes.
+          Refusing to arm a bus for a length of time nothing can state." ;;
+  esac
+fi
 
 # --- Phoenix version drift -------------------------------------------------
 # If the vendordep was upgraded, the cached hardware natives are stale: they
@@ -139,8 +171,24 @@ SIMT="$JNI/libCTRE_PhoenixTools_Sim.so"
 [ -r "$SIM6" ] || die "missing $SIM6 - the native extraction did not complete"
 [ -r "$SIMT" ] || die "missing $SIMT - the native extraction did not complete"
 
-[ -r "$JAR" ] || die "no robot jar at $JAR
+if [ "$TUNER" = "1" ]; then
+  # The tuner server runs none of this jar. It is on the classpath as a LIBRARY
+  # BUNDLE: the copy of Phoenix and WPILib that is known to match the natives
+  # staged beside it, which is exactly the property a jar pulled from anywhere
+  # else would not have. So a stale jar is fine here - it only has to contain a
+  # Phoenix of the right version - and that is worth knowing on the day the code
+  # will not compile and you want to turn a motor anyway.
+  [ -r "$JAR" ] || die "no jar at $JAR to take Phoenix and WPILib from.
+          -TunerOnly runs no robot code, but it still needs a copy of the
+          libraries that matches the natives, and the jar you already build is
+          the one thing guaranteed to be it. An old jar will do.
+          Build one once:  .\\gradlew.bat shadowJar"
+  [ -r "$BENCH/TunerServer.java" ] || die "no $BENCH/TunerServer.java
+          The bench did not finish copying itself into WSL. Re-run run-bench.ps1."
+else
+  [ -r "$JAR" ] || die "no robot jar at $JAR
           Build on Windows first:  .\\gradlew.bat shadowJar"
+fi
 
 # --- are these really the libraries we think they are? ---------------------
 # The gates below compare the hardware build against $JNI's PRISTINE sim build.
@@ -339,17 +387,32 @@ ok "hardware natives staged ($(cat "$HWSRC/VERSION" 2>/dev/null))"
 
 EXT="$LIB/libhalsim_gui.so:$LIB/libhalsim_ds_socket.so"
 [ "$NOGUI" = "1" ] && EXT="$LIB/libhalsim_ds_socket.so"
+# The tuner server loads NO halsim extension. There is no robot framework here to
+# feed, no OpMode to pick and no Enable to press: the enable it uses is fed
+# directly, in-process, and an extension that exists to move DriverStation state
+# into a HAL nothing reads would be a moving part with no job.
+[ "$TUNER" = "1" ] && EXT=""
 for e in $(echo "$EXT" | tr ':' ' '); do
   [ -r "$e" ] || die "halsim extension missing: $e"
 done
 
 [ -d "$RUNDIR" ] || die "working directory does not exist: $RUNDIR"
 
-info "jar: $JAR ($(stat -c %s "$JAR" 2>/dev/null) bytes, $(date -r "$JAR" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+if [ "$TUNER" = "1" ]; then
+  info "classpath: $JAR ($(stat -c %s "$JAR" 2>/dev/null) bytes, $(date -r "$JAR" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+  info "           libraries only - no code from this jar is run"
+else
+  info "jar: $JAR ($(stat -c %s "$JAR" 2>/dev/null) bytes, $(date -r "$JAR" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+fi
 info "cwd: $RUNDIR"
 echo ""
-echo "   Tuner X: connect to 127.0.0.1 while this is running"
-echo "   Ctrl-C here stops the robot program"
+if [ "$TUNER" = "1" ]; then
+  echo "   Tuner X: connect to 127.0.0.1, then Control -> ENABLED to drive a device"
+  echo "   Ctrl-C here disarms the bus"
+else
+  echo "   Tuner X: connect to 127.0.0.1 while this is running"
+  echo "   Ctrl-C here stops the robot program"
+fi
 echo ""
 
 cd "$RUNDIR" || die "cannot cd $RUNDIR"
@@ -419,6 +482,36 @@ if [ -n "${BENCH_RUN_SECONDS:-}" ]; then
   # fraction is kept rather than truncated so the comparison does not also carry
   # a second of rounding at each end.
   info "[bench] robot launch at $(cut -d' ' -f1 /proc/uptime), window ${BENCH_RUN_SECONDS}s"
+fi
+
+if [ "$TUNER" = "1" ]; then
+  # Source-file mode: the JDK compiles TunerServer.java in memory against the jar
+  # on the classpath and runs it. No build step, no artefact, and no chance of the
+  # thing that runs being a stale copy of the thing in this repo.
+  #
+  # -cp rather than -jar, and that is not a detail: -jar would ignore the
+  # classpath entirely and run the shadow jar's own Main-Class, which is the
+  # student's robot program - the precise thing this mode exists not to do.
+  #
+  # HALSIM_EXTENSIONS is deliberately not exported here at all, rather than
+  # exported empty. An empty value is still a value, and the HAL is entitled to
+  # read it as "load this list", which is not what "there are no extensions"
+  # should have to mean.
+  CTR_TARGET=Hardware \
+  LD_LIBRARY_PATH="$LIB" \
+  exec $RUNNER "$JH/bin/java" \
+    -Djava.library.path="$LIB" \
+    --add-opens java.base/jdk.internal.vm=ALL-UNNAMED \
+    --add-opens java.base/java.lang=ALL-UNNAMED \
+    --enable-native-access=ALL-UNNAMED \
+    -cp "$JAR" \
+    "$BENCH/TunerServer.java" "$TUNER_BUS" "$TUNER_MINUTES"
+  # Unreachable: a failed exec exits a non-interactive shell rather than
+  # returning. It is here because of what the next statement in this file is - if
+  # that assumption were ever wrong, control would fall through into the ROBOT
+  # launch, and -TunerOnly would silently run the student's code on an armed bus.
+  # That is not a failure mode to leave resting on a shell rule.
+  die "exec of the Tuner X server returned - refusing to fall through to the robot"
 fi
 
 CTR_TARGET=Hardware \
