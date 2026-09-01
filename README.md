@@ -145,7 +145,7 @@ gains** — slcan is materially slower than a CANivore and the timing was never
 characterised. Good for verifying wiring and device IDs, exercising command and
 OpMode logic, and Tuner X work. Details in [SETUP.md](SETUP.md#limits).
 
-A CANivore costs about $100 and is the supported, plug-in-and-go answer. This
+A CANivore costs $300 and is the supported, plug-in-and-go answer. This
 rig trades money for complexity — it is the free fallback or the second station,
 not necessarily the primary path for a student-facing workshop.
 
