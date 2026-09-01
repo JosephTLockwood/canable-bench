@@ -7,6 +7,13 @@ Phoenix Tuner X — instead of a CANivore.
 This is a standalone tool. It lives outside your robot code and works on any
 WPILib project; by default it operates on the directory you are standing in.
 
+New computer? Download **`canable-bench-setup.exe`** from
+[Releases](https://github.com/JosephTLockwood/canable-bench/releases) and run it.
+It unpacks the bench and does the one-time setup. It is not code-signed, so
+Windows will show *"Windows protected your PC"* — **More info** → **Run anyway**.
+
+From a clone it is the same two commands it always was:
+
 ```powershell
 cd C:\path\to\YourRobotProject
 C:\path\to\canable-bench\setup.ps1        # once per computer
@@ -56,7 +63,24 @@ prebuilt/<kernel>/ stripped kernel modules, so most machines skip the build
 reference/
   BenchAuto.java   optional @Autonomous that MOVES a real arm - 3 V for 0.6 s
                    on Enable. Nothing loads it; you copy it in. See SETUP.md.
+tools/             builds the release exe. Not shipped inside it.
+  BenchInstaller.cs  the self-extracting installer
+  build-release.ps1  packs the repo into it and cuts the GitHub release
 ```
+
+## Cutting a release
+
+`git tag v0.3.1 && git push origin v0.3.1` — CI builds the exe and attaches it.
+By hand, on any Windows machine with a checkout:
+
+```powershell
+.\tools\build-release.ps1 -Version v0.3.1            # dist\canable-bench-setup.exe
+.\tools\build-release.ps1 -Version v0.3.1 -Publish   # and push it to Releases
+```
+
+There is no toolchain to install: it compiles with the C# compiler that ships
+inside Windows, and takes the payload from `git archive` so the shell scripts
+keep the LF endings `.gitattributes` gives them.
 
 Inside WSL, `/opt/bench` holds:
 

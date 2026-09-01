@@ -25,9 +25,77 @@ directory you are standing in, or on whatever you pass to `-Project`.
 
 **Windows**
 
-- Windows 10/11 with virtualization enabled in BIOS
-- WSL2 (`wsl --install` in an admin PowerShell, then reboot, if you don't have it)
-- Everything else is installed for you
+Four things have to be true before setup can start. Everything else it installs
+for you.
+
+| | |
+|---|---|
+| **64-bit Windows 10 (21H2+) or 11** | With virtualization enabled in BIOS/UEFI. On a laptop this is usually already on; on a desktop with a fresh BIOS it often is not. |
+| **The modern WSL, updated** | `wsl --version` must answer with a version number. If it prints usage instead, you have the old in-box WSL — run `wsl --update`. If WSL is missing entirely, `wsl --install` in an **admin** PowerShell, then **reboot**. |
+| **WPILib installed, and a project that builds** | Setup pins the Linux natives to the versions *your* project declares, so it needs one. `.\gradlew.bat build` should already work — the bench uses your existing Windows toolchain, it does not install a second one. |
+| **Administrator, once** | Two steps genuinely need it: installing usbipd-win, and claiming the CANable for WSL. You will see UAC prompts. Nothing else is elevated. |
+
+Also worth knowing before you start:
+
+- **~15 GB of free disk**, mostly the Ubuntu distro and a Gradle cache that
+  starts empty. If your WSL kernel has no prebuilt modules (see below), budget
+  **another 12 GB** for the one-time kernel build.
+- **Network access** to the Ubuntu archive, CTRE's maven, and Gradle's CDN. A
+  school proxy that intercepts TLS is the single most common reason setup stops
+  partway.
+- **Your WSL kernel version matters**, and it is the one prerequisite you cannot
+  install your way out of. See [below](#does-the-wsl-version-matter).
+
+### Does the WSL version matter?
+
+The WSL *app* version only has to be modern enough to install a distro without
+prompting — anything from `wsl --update` is fine. The **kernel** version is the
+one that decides whether setup takes ten minutes or forty.
+
+WSL is missing the CAN and joystick drivers, so the bench supplies them as
+kernel modules — and a kernel module only loads into the exact kernel it was
+built against. This repository ships prebuilt ones:
+
+```
+prebuilt/
+  6.6.87.2-microsoft-standard-WSL2/    slcan vcan vxcan gs_usb joydev
+```
+
+Check what you have, and compare:
+
+```powershell
+wsl -d Ubuntu-24.04 -- uname -r
+```
+
+- **It matches a folder above** — setup uses them and never opens a compiler.
+  About ten minutes, nearly all of it downloading.
+- **It doesn't** — setup builds them from Microsoft's kernel source. 20–30
+  minutes and ~12 GB, once. It then caches the result into
+  `prebuilt/<your-kernel>/`. **Commit that folder and push it**: every machine
+  after this one on the same kernel skips the build entirely, which is the whole
+  point of that directory being in the repository.
+
+Two consequences worth planning around:
+
+1. **Set up your machines on the same WSL version.** A lab of identical images
+   pays the build cost once. Mixed versions pay it per kernel.
+2. **`wsl --update` later changes the kernel**, and the modules stop loading.
+   That is not a failure you have to debug — the bench says
+   `kernel changed underneath the bench`, and re-running `setup.ps1` fixes it.
+
+### A note on running the scripts
+
+If you cloned with `git`, nothing here applies. If you downloaded a ZIP from
+GitHub, every file inside arrives marked as coming from the internet, and
+PowerShell's default execution policy refuses to run unsigned `.ps1` files at
+all — `setup.ps1` will fail with *"running scripts is disabled on this system"*
+before it does anything. Either use the [installer](#3-set-up-the-computer-once),
+which side-steps both, or unblock the folder once:
+
+```powershell
+Get-ChildItem -Recurse C:\path\to\canable-bench | Unblock-File
+powershell -ExecutionPolicy Bypass -File C:\path\to\canable-bench\setup.ps1
+```
 
 ---
 
@@ -69,12 +137,40 @@ power — fix that before blaming anything else.
 
 ## 3. Set up the computer (once)
 
-Plug the CANable in, then from inside your robot project:
+Plug the CANable in first — setup claims it for WSL while it is there.
+
+### The installer
+
+Download **`canable-bench-setup.exe`** from
+[Releases](https://github.com/JosephTLockwood/canable-bench/releases) and run it.
+It unpacks the bench to `%USERPROFILE%\canable-bench`, asks which robot project
+to pin the natives to (or uses the folder you ran it from), and runs setup.
 
 ```powershell
+canable-bench-setup.exe                                   # asks for the project
+canable-bench-setup.exe --project C:\path\to\YourRobot    # or tell it
+canable-bench-setup.exe --dir D:\tools\canable-bench      # unpack elsewhere
+```
+
+**Windows will say "Windows protected your PC."** The executable is not
+code-signed — signing needs a certificate this project does not have. Click
+**More info**, then **Run anyway**. If you would rather not trust an unsigned
+binary, the clone below does exactly the same work and you can read every line
+of it first.
+
+When it finishes it leaves a `run-bench.cmd` next to the bench with your project
+baked in, so every session after this one is a double-click.
+
+### Or from a clone
+
+```powershell
+git clone https://github.com/JosephTLockwood/canable-bench.git
 cd C:\path\to\YourRobotProject
 C:\path\to\canable-bench\setup.ps1
 ```
+
+Clone rather than download a ZIP, or read
+[the note above](#a-note-on-running-the-scripts) first.
 
 Setup needs a robot project because the natives it downloads are pinned to the
 versions that project declares. That does not tie the bench to it — `run-bench`
@@ -460,6 +556,10 @@ disconnects; that is expected, not a fault.
 
 | Symptom | Cause and fix |
 |---|---|
+| `running scripts is disabled on this system` | PowerShell's execution policy, on a bench downloaded as a ZIP rather than cloned. Either use the installer exe, or `Get-ChildItem -Recurse <bench> \| Unblock-File` and launch with `powershell -ExecutionPolicy Bypass -File ...`. |
+| "Windows protected your PC" on the installer | Expected. `canable-bench-setup.exe` is not code-signed. **More info** → **Run anyway**, or clone the repository and run `setup.ps1` instead. |
+| `this machine has the old in-box WSL` | Windows shipped a WSL that cannot install a distro without prompting for a username, and setup would hang on that prompt. `wsl --update`, reboot, re-run. |
+| Setup spends half an hour "building from source" | Your WSL kernel has no prebuilt modules. Expected once — and it caches the result into `prebuilt/<kernel>/`. **Commit and push that folder** so the next machine skips it. See [Does the WSL version matter?](#does-the-wsl-version-matter) |
 | `frames in 2s: 0` / `nothing is talking on <bus>` | Device unpowered, mis-wired, or unterminated. Check the status LED first — dark means no power. The software half of the rig is fine when you see this; do not go looking at natives. |
 | `could not write the bus report` / `has no line reading frames=` | The bench will not say "bench is up" when it cannot record what answered on the wire, because every later check of the bus reads that one file. The first message is a full or read-only WSL disk - check it with `wsl -d Ubuntu-24.04 -- df -h /`. The second means the file is there but nothing can parse it; `wsl -d Ubuntu-24.04 -- cat -A /opt/bench/bus-report` shows the padding or stray carriage return that did it. |
 | `the Windows build failed` | It is your project's own build. Fix it in the editor; the bench never sees code Gradle refused to compile. |

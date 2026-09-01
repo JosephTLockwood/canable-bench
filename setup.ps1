@@ -74,6 +74,26 @@ Head "WSL2"
 if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
   Fail "WSL is not available. Install it (admin PowerShell: wsl --install), reboot, re-run this."
 }
+
+# `wsl --version` exists only in the modern, separately-shipped WSL. Windows 10
+# and un-updated Windows 11 machines still carry the old in-box component, where
+# it prints usage and exits non-zero - and that build has no `--no-launch`, so
+# the install below would drop into an interactive first-run prompt asking for a
+# UNIX username and hang there forever with no explanation. Ask now.
+# (--version answers in UTF-16, hence the null strip, same as --list below.)
+$wslVer = (& wsl.exe --version 2>&1 | Out-String) -replace "`0", ''
+if ($LASTEXITCODE -ne 0 -or $wslVer -notmatch 'WSL version:\s*([\d\.]+)') {
+  Fail @"
+this machine has the old in-box WSL, which cannot install a distro
+          non-interactively. Update it, reboot, and re-run this:
+
+            wsl --update
+
+          If that says WSL is not installed at all:  wsl --install
+"@
+}
+Ok "WSL $($Matches[1])"
+
 $installed = (wsl.exe --list --quiet) -replace "`0", '' -split "`r?`n" | ForEach-Object { $_.Trim() }
 if ($installed -notcontains $Distro) {
   Say "installing $Distro (a few minutes)"

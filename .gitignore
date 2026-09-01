@@ -9,3 +9,7 @@
 
 # Left behind if padd.py is ever byte-compiled locally. Never wanted in the repo.
 __pycache__/
+
+# Release build output: the payload zip, the stamped source, and the exe itself.
+# Rebuilt from any checkout by tools/build-release.ps1, so it is never committed.
+dist/
