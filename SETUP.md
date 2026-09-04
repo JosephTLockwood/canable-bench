@@ -413,6 +413,28 @@ boots either side of it. `start-vm.ps1` watches the console for it and restarts
 the guest once by itself, which costs forty seconds and needs nobody to notice.
 Twice in a row is a real signal and it stops and says so.
 
+**A guest can also die mid-session**, and that one is not retried because there
+is nothing useful to retry. Seen once, on a host that had 1.6 GB of 16 GB free at
+the time:
+
+```
+Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000008b
+CPU: 2 PID: 1 Comm: systemd
+```
+
+— systemd taking a `SIGSEGV` after 32 minutes up, with no OOM kill, no
+filesystem error and nothing else in the console before it. The cause was never
+established, and host memory pressure is a suspicion rather than a finding.
+
+What matters is what it cost, because that was designed for: nothing. QEMU stays
+alive with a dead guest inside it, so the symptom is *benchd stops answering* —
+which is the troubleshooting row that points here. `vm\start-vm.ps1 -Stop` and a
+fresh start brought it back **in 13 s** with the copy-on-write overlay intact:
+root filesystem clean, all 46 extracted natives still there under the same
+fingerprint, the CTRE hardware natives and the staged jar still in place. Nothing
+expensive had to be done again. Do **not** reach for `-Reset` when a guest dies
+like this: restarting keeps the twelve minutes, and resetting throws them away.
+
 #### Two findings worth keeping
 
 **The log pane is a tail of a file, not a wrapper around `System.out`.** The one
