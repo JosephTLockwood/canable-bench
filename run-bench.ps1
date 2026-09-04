@@ -663,7 +663,7 @@ if ($SmokeTest) {
   Ok "PASS - Phoenix connected to $BusName, not the simulator"
   Say "devices answering on the bus: $devices"
   Write-Host ""
-  Say "The rig is good. Run without -SmokeTest for the GUI."
+  Say "The rig is good. Run without -SmokeTest for the driver station."
   exit 0
 }
 

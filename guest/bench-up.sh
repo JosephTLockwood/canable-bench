@@ -100,7 +100,24 @@ step "bus check"
 REPORT="$BENCH/bus-report"
 rm -f "$REPORT"
 
+# Sampled twice before a bus is called silent, and the second sample is not
+# superstition: measured on a CANable that had just been plugged in, the first
+# two-second window caught 0 frames on a bus that was carrying 372 in the very
+# next run, with the same wiring and the same powered device. slcand has only
+# just opened the adapter at this point, the host end of the relay has only just
+# opened the COM port, and a device that was powered on alongside the adapter is
+# still booting. All three settle in about a second.
+#
+# The cost of the retry is two seconds on a genuinely dead bus. The cost of not
+# retrying is telling a student to go and check their wiring, 12 V and
+# termination when every one of those was already right - which is the most
+# expensive wrong answer this script can give.
 COUNT=$(timeout 2 candump "$IFNAME" 2>/dev/null | wc -l)
+if [ "$COUNT" -eq 0 ]; then
+  info "frames in 2s: 0 - waiting a moment and sampling again"
+  sleep 2
+  COUNT=$(timeout 2 candump "$IFNAME" 2>/dev/null | wc -l)
+fi
 info "frames in 2s: $COUNT"
 DEVICES=""
 if [ "$COUNT" -eq 0 ]; then

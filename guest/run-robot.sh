@@ -403,8 +403,10 @@ if ! flock -n 9; then
           Java on this bench right now:
 $HOLDER
 
-          Close that session's Simulation GUI window, or Ctrl-C the terminal it
-          is running in, then start this one again.
+          Ctrl-C the terminal that session is running in, then start this one
+          again. Closing its browser tab is not enough: that disables the robot
+          within 400 ms, which is the safe half, but the JVM keeps running and
+          keeps holding this lock.
 
           If there is no such window - the terminal was closed and the process
           was orphaned - stop it by pid, from PowerShell:
