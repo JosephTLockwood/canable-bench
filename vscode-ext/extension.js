@@ -12,10 +12,10 @@
 //
 // In an ordinary integrated terminal, not a task and not a background process.
 // That is deliberate: run-bench.ps1 is interactive. It streams the bring-up,
-// hands you a Simulation GUI, and Ctrl-C in that terminal is the CLEAN way to
-// stop the robot - the one that lets the JVM run its shutdown hooks so Phoenix
-// commands neutral before the bus closes. A task runner would hide the output
-// and give the student no obvious way to stop.
+// opens the driver station in a browser tab, and Ctrl-C in that terminal is the
+// CLEAN way to stop the robot - the one that lets the JVM run its shutdown hooks
+// so Phoenix commands neutral before the bus closes. A task runner would hide
+// the output and give the student no obvious way to stop.
 //
 // Arguments go through `shellArgs` as an ARRAY. VS Code quotes each element, so
 // a project path with spaces survives; building one command string by hand and
@@ -96,16 +96,11 @@ function run(context, extraArgs, terminalName) {
 
 function activate(context) {
   context.subscriptions.push(
-    // No -Controller variant. Gamepads are streamed in by default now, and a
-    // second near-identical entry in the palette was a choice nobody could make
-    // usefully - the two differed only in whether the thing you already plugged
-    // in would work. If there is no pad, run-bench.ps1 says so and carries on.
-    //
-    // No -Pads variant either, and for a sharper reason: the default already
-    // creates one virtual pad per controller that is plugged in. -Pads only
-    // exists for the session where the controllers have not arrived yet, which
-    // is a decision about the room rather than about the code, and it belongs in
-    // the terminal where whoever made it can see what they asked for.
+    // No arguments, and no near-identical second entry for controllers. The
+    // driver station opens in a browser tab and reads whatever gamepads that tab
+    // can see, so there is no setting to get wrong and nothing to choose between
+    // in a palette. If no pad is plugged in, the page says so and Enable still
+    // works.
     vscode.commands.registerCommand('canableBench.simulate', function () {
       run(context, [], 'CAN Simulate');
     }),

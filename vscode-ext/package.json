@@ -30,7 +30,7 @@
       {
         "command": "canableBench.smokeTest",
         "category": "WPILib",
-        "title": "CAN Bench: Verify the rig (no GUI, no motion)"
+        "title": "CAN Bench: Verify the rig (no driver station, no motion)"
       }
     ],
     "configuration": {

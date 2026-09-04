@@ -29,18 +29,21 @@ param(
   [switch]$Publish,
   # Overwrite an existing release of the same tag rather than refusing.
   [switch]$Force,
-  # A directory holding bench.qcow2 and qemu.zip - the two assets the school
-  # edition needs and neither git nor `git archive` can carry (about 850 MB
-  # between them). Build them with vm/build-image.sh and vm/trim-qemu.sh, then
-  # point at the directory they landed in.
+  # A directory holding bench.qcow2 and qemu.zip - the two things the bench needs
+  # that neither git nor `git archive` can carry (about 850 MB between them).
+  # Build them with vm/build-image.sh and vm/trim-qemu.sh, then point at the
+  # directory they landed in.
   #
-  # Without this the second installer is not built at all, and that is the right
-  # default rather than an inconvenience: canable-bench-vm-setup.exe carries the
-  # SHA-256 of both files and refuses to install anything that does not match, so
-  # an exe built without them would be one that cannot verify what it downloads.
+  # REQUIRED for a real release, and the build refuses without it rather than
+  # producing something that looks finished. The exe carries the SHA-256 of both
+  # files and will not install anything that does not match, so an exe built
+  # without them is an exe that cannot verify what it downloads.
+  #
+  # -CheckOnly builds without them, with placeholder checksums, purely to prove
+  # the C# still compiles and the payload is still whole. What it produces is
+  # deliberately unusable and is deleted at the end. CI runs that.
   [string]$VmAssets = '',
-  # Build only the WSL installer, even with -VmAssets given.
-  [switch]$SkipVm
+  [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
 $Repo = Split-Path -Parent $PSScriptRoot
@@ -92,8 +95,8 @@ $zip = Join-Path $dist 'payload.zip'
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 
 # `git archive` and not Compress-Archive: it takes exactly the tracked files,
-# with the .gitattributes line endings applied (LF in wsl/*.sh, CRLF in *.ps1).
-# A CRLF shebang inside WSL is a "bad interpreter" failure, so this is not a
+# with the .gitattributes line endings applied (LF in guest/*.sh, CRLF in *.ps1).
+# A CRLF shebang in the guest is a "bad interpreter" failure, so this is not a
 # cosmetic difference - Compress-Archive over the working tree would ship
 # whatever happens to be on this disk.
 $tree = 'HEAD'
@@ -164,9 +167,10 @@ try {
 # scripts are: both are compiled at LAUNCH, from source, so a payload missing one
 # builds, installs and runs perfectly until somebody asks for that mode - and then
 # fails on the bench rather than here.
-foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl/setup.sh', 'lib/Usb.ps1',
-                    'lib/Backend.ps1', 'wsl/run-robot.sh', 'wsl/BenchDS.java',
-                    'wsl/TunerServer.java', 'vm/start-vm.ps1', 'vm/can-relay.ps1')) {
+foreach ($need in @('run-bench.ps1', 'lib/Benchd.ps1', 'guest/bench-up.sh',
+                    'guest/stage.sh', 'guest/natives.sh', 'guest/benchd.py',
+                    'guest/run-robot.sh', 'guest/BenchDS.java', 'guest/TunerServer.java',
+                    'vm/start-vm.ps1', 'vm/can-relay.ps1')) {
   if ($names -notcontains $need) { Fail "payload is missing $need - check the archive excludes" }
 }
 # Nothing from vm/prototype, ever. It carries absolute paths from the session that
@@ -174,14 +178,10 @@ foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl/setup.sh', 'lib/Usb.ps1',
 # in a directory that has nothing to do with them.
 $proto = @($names | Where-Object { $_ -like 'vm/prototype/*' })
 if ($proto.Count -gt 0) { Fail "the payload contains $($proto.Count) file(s) from vm/prototype - fix the excludes" }
-$modules = @($names | Where-Object { $_ -like 'prebuilt/*.ko' -or $_ -like 'prebuilt/*/*.ko' })
-if ($modules.Count -eq 0) {
-  # Not fatal: a bench with no prebuilt modules still works, it just costs the
-  # next machine a 20-30 minute kernel build. Worth saying out loud though.
-  Warn "no prebuilt kernel modules in the payload - every install will build them"
-} else {
-  Ok "$($modules.Count) prebuilt kernel module(s)"
-}
+# There are no prebuilt kernel modules to check for any more, and their absence is
+# the point: they existed because WSL's kernel ships no slcan, vcan or can-dev and
+# rebuilds /lib/modules on every boot. The guest image installs
+# linux-modules-extra once, under KVM, for every machine that will ever run it.
 Ok "$($entries.Count) files, $([math]::Round((Get-Item $zip).Length / 1KB)) KB"
 
 # --------------------------------------------------------------- compile ----
@@ -207,8 +207,7 @@ $src = Join-Path $PSScriptRoot 'BenchInstaller.cs'
 $vmAssetFiles = @()
 $imageSha = ''
 $qemuSha = ''
-$buildVm = $false
-if ($VmAssets -and -not $SkipVm) {
+if ($VmAssets) {
   $VmAssets = (Resolve-Path -LiteralPath $VmAssets).Path
   $imageFile = Join-Path $VmAssets 'bench.qcow2'
   $qemuFile  = Join-Path $VmAssets 'qemu.zip'
@@ -223,13 +222,25 @@ if ($VmAssets -and -not $SkipVm) {
   Ok "bench.qcow2  $([math]::Round((Get-Item $imageFile).Length / 1MB)) MB  $imageSha"
   Ok "qemu.zip     $([math]::Round((Get-Item $qemuFile).Length / 1MB)) MB  $qemuSha"
   $vmAssetFiles = @($imageFile, $qemuFile)
-  $buildVm = $true
-} elseif ($SkipVm) {
-  Say "-SkipVm: not building the school-computer installer"
+} elseif ($CheckOnly) {
+  # Placeholders that cannot match anything. The exe built from them compiles,
+  # stamps and extracts, and refuses to install - which is exactly what a
+  # compile check should produce.
+  Warn "-CheckOnly: stamping placeholder checksums. The exe will NOT be usable."
+  $imageSha = ('0' * 64)
+  $qemuSha  = ('0' * 64)
 } else {
-  Warn "no -VmAssets, so canable-bench-vm-setup.exe is not being built."
-  Say  "That edition embeds the SHA-256 of the guest image and QEMU, so it cannot"
-  Say  "be built without them. See vm/build-image.sh and vm/trim-qemu.sh."
+  Fail "no -VmAssets. The installer embeds the SHA-256 of the guest image and of
+          QEMU, so it cannot be built without them - an exe that cannot verify
+          what it downloads is worse than no exe.
+
+          Build the two assets once, on a machine with /dev/kvm:
+            sudo vm/build-image.sh
+            vm/trim-qemu.sh --from <extracted qemu>
+          then point at the directory they landed in:
+            .\tools\build-release.ps1 -Version $Version -VmAssets <dir>
+
+          To check only that this still compiles:  -CheckOnly"
 }
 
 # The URLs the vm installer will fetch from. They point at the release this build
@@ -238,17 +249,11 @@ if ($VmAssets -and -not $SkipVm) {
 # image and then fail its own checksum.
 $assetBase = "https://github.com/$Slug/releases/download/$Version"
 
-function Build-Installer([string]$edition, [string]$outName) {
-  <#
-    One edition of the installer. Two exes come out of one .cs file, stamped
-    differently - see the note on Edition in BenchInstaller.cs for why that is one
-    file rather than two.
-  #>
-  $staged = Join-Path $dist ("BenchInstaller.$edition.cs")
+function Build-Installer([string]$outName) {
+  $staged = Join-Path $dist 'BenchInstaller.stamped.cs'
   (Get-Content -LiteralPath $src -Raw).
     Replace('__VERSION__',   $Version).
     Replace('__COMMIT__',    $commit).
-    Replace('__EDITION__',   $edition).
     Replace('__IMAGE_URL__', "$assetBase/bench.qcow2").
     Replace('__IMAGE_SHA__', $imageSha).
     Replace('__QEMU_URL__',  "$assetBase/qemu.zip").
@@ -268,15 +273,13 @@ function Build-Installer([string]$edition, [string]$outName) {
          /reference:System.IO.Compression.FileSystem.dll `
          /reference:System.Windows.Forms.dll `
          "$staged"
-  if ($LASTEXITCODE -ne 0) { Fail "compile failed for the $edition edition" }
+  if ($LASTEXITCODE -ne 0) { Fail "compile failed" }
   Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
   Ok "$out ($([math]::Round((Get-Item $out).Length / 1KB)) KB)"
   return $out
 }
 
-$exe = Build-Installer 'wsl' 'canable-bench-setup.exe'
-$vmExe = $null
-if ($buildVm) { $vmExe = Build-Installer 'vm' 'canable-bench-vm-setup.exe' }
+$exe = Build-Installer 'canable-bench-setup.exe' 
 
 # ------------------------------------------------------------ smoke test ----
 Head "smoke test"
@@ -284,37 +287,33 @@ Head "smoke test"
 # --version proves the assembly loads, the stamp took, and (because the resource
 # is embedded in the same file) that the exe is not truncated. Cheap, and it has
 # caught a bad /resource path before now.
-foreach ($candidate in @($exe, $vmExe) | Where-Object { $_ }) {
-  $reported = (& $candidate --version 2>&1 | Out-String).Trim()
-  if ($LASTEXITCODE -ne 0) { Fail "$(Split-Path -Leaf $candidate) did not run: $reported" }
-  if ($reported -notmatch [regex]::Escape($Version)) { Fail "version stamp did not take in $(Split-Path -Leaf $candidate): $reported" }
-  Ok "$(Split-Path -Leaf $candidate): $reported"
-}
-# The vm edition's --help is the one place its stamped identity is visible without
-# running an install, and it is worth checking the stamp actually took: an exe
-# built from an unsubstituted template would carry the literal "__EDITION__" and
-# behave as the WSL edition, which on a machine with no WSL fails several minutes
-# later with a message about a missing distribution.
-if ($vmExe) {
-  $help = (& $vmExe --help 2>&1 | Out-String)
-  if ($help -notmatch 'no WSL, no Hyper-V') { Fail "canable-bench-vm-setup.exe was not stamped as the vm edition" }
-  if ($help -match '__') { Fail "canable-bench-vm-setup.exe has an unsubstituted __TEMPLATE__ in it" }
-  Ok "vm edition stamped, asset checksums embedded"
-}
+$reported = (& $exe --version 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) { Fail "the built exe did not run: $reported" }
+if ($reported -notmatch [regex]::Escape($Version)) { Fail "version stamp did not take: $reported" }
+Ok $reported
+# --help is the one place the stamped text is visible without running an install,
+# so it is worth checking every placeholder really got substituted. An exe built
+# from an unsubstituted template compiles and runs perfectly well, and then fails
+# an install several minutes in with a message about a checksum.
+$help = (& $exe --help 2>&1 | Out-String)
+if ($help -match '__[A-Z_]+__') { Fail "the exe has an unsubstituted __TEMPLATE__ in it" }
+if ($help -notmatch 'no Hyper-V, no administrator') { Fail "the exe's help text is not the one this build expects" }
+Ok "help text stamped, asset checksums embedded"
 
 # Unpack into a scratch directory and confirm the bench really came out whole.
 $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("canable-bench-probe-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 try {
   & $exe --extract-only --dir $probe | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "--extract-only failed" }
-  foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl\setup.sh', 'lib\Usb.ps1',
-                      'lib\Backend.ps1', 'wsl\run-robot.sh', 'wsl\BenchDS.java',
-                      'wsl\TunerServer.java', 'vm\start-vm.ps1', 'vm\can-relay.ps1')) {
+  foreach ($need in @('run-bench.ps1', 'lib\Benchd.ps1', 'guest\bench-up.sh',
+                      'guest\natives.sh', 'guest\benchd.py', 'guest\run-robot.sh',
+                      'guest\BenchDS.java', 'guest\TunerServer.java',
+                      'vm\start-vm.ps1', 'vm\can-relay.ps1')) {
     if (-not (Test-Path -LiteralPath (Join-Path $probe $need))) { Fail "extracted bench is missing $need" }
   }
   # The one thing a Windows ZIP round-trip is most likely to have broken.
-  $shebang = [System.IO.File]::ReadAllBytes((Join-Path $probe 'wsl\setup.sh'))[0..40]
-  if ($shebang -contains 13) { Fail "wsl\setup.sh came out with CRLF line endings - it will not run in WSL" }
+  $shebang = [System.IO.File]::ReadAllBytes((Join-Path $probe 'guest\bench-up.sh'))[0..40]
+  if ($shebang -contains 13) { Fail "guest\bench-up.sh came out with CRLF line endings - the guest will not run it" }
   Ok "extracted cleanly, shell scripts are LF"
 } finally {
   Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
@@ -327,70 +326,83 @@ Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 # to `gh release create --notes-file` instead of keeping a second copy of this
 # text in the workflow.
 $notes = Join-Path $dist 'release-notes.md'
-$vmNotes = if ($vmExe) { @"
-
-### On a computer you are not an administrator on
-
-Download **canable-bench-vm-setup.exe** instead. It needs no WSL, no Hyper-V and
-no administrator: the bench runs inside a Linux guest under QEMU in software
-emulation, and the CANable stays a COM port on Windows. Enable, the OpMode list
-and the gamepads open in your browser.
-
-It downloads two more files from this release the first time it runs -
-``bench.qcow2`` (the guest, about 800 MB) and ``qemu.zip`` (about 40 MB) - and
-checks both against a SHA-256 built into the exe. For a room with no internet,
-put those two on a memory stick and pass ``--assets D:\``.
-
-Expect it to be slower: about a minute to boot the guest, and the first run on a
-new project spends several more minutes fetching that project's Linux libraries.
-Later runs skip both.
-
-It needs an **slcan-firmware** CANable (``16d0:117e``), which Windows shows as a
-COM port. A candleLight/gs_usb adapter cannot work without a driver, and a driver
-needs the administrator this edition exists to do without.
-
-None of the prerequisites below apply to this edition - no WSL, no reboot, no
-elevation. It needs 64-bit Windows 10 or 11, about 2 GB of disk, and a robot
-project that builds.
-"@ } else { '' }
 @"
 Download **canable-bench-setup.exe** below and run it. It unpacks the bench to
-``%USERPROFILE%\canable-bench`` and runs the one-time setup against your robot
-project - picking one with a file dialog if you did not start from inside it.
-$vmNotes
+``%USERPROFILE%\canable-bench``, fetches the Linux guest it runs in, and writes
+a ``run-bench.cmd`` you double-click every session after that. It asks for your
+robot project with a file dialog if you did not start from inside one.
+
+**Nothing is installed and nothing is elevated.** No WSL, no Hyper-V, no driver,
+no service, no administrator at any point - which is the whole reason this exists.
+The bench runs inside a Linux guest under QEMU in pure software emulation, and the
+CANable stays a COM port on Windows' own in-box driver. Enable, the OpMode list,
+the live log and the gamepads open in your browser.
 
 The executable is **not code-signed**, so Windows will show *"Windows protected
-your PC"*. Click **More info** then **Run anyway**. If you would rather not,
-clone the repository and run ``setup.ps1`` instead; it does exactly the same work.
+your PC"*. Click **More info** then **Run anyway**. If your machine refuses it
+outright instead, that is a policy block rather than SmartScreen - SETUP.md has
+how to tell an AppLocker block from antivirus, and what to do about each.
 
-### Before you run canable-bench-setup.exe
+### Before you run it
 
-- Windows 10/11 with virtualization enabled in BIOS
-- WSL2 installed: ``wsl --install`` in an admin PowerShell, then reboot
+- 64-bit Windows 10 or 11
+- about 2 GB of free disk
 - WPILib installed, and a robot project that builds
+- an **slcan-firmware** CANable (``16d0:117e``), which Windows shows as a COM
+  port. A candleLight/gs_usb adapter cannot work here: it is a raw USB device
+  with no serial interface, so reaching it needs a driver, and a driver needs the
+  administrator this edition does without.
 
-### What it does
+### What it downloads, once
 
-- unpacks the bench, kernel modules included
-- installs Ubuntu 24.04, usbipd-win, ``can-utils`` and JDK 25
-- downloads the CTRE and WPILib Linux natives your vendordeps pin
-- adds the CAN commands to WPILib's VS Code
-- writes ``run-bench.cmd``, so every session after this is a double-click
+- ``bench.qcow2`` - the Linux guest, about 800 MB
+- ``qemu.zip`` - a trimmed QEMU, about 40 MB
 
-Full instructions, wiring and troubleshooting: [SETUP.md](https://github.com/JosephTLockwood/canable-bench/blob/main/SETUP.md)
+Both are checked against a SHA-256 built into the exe, so a truncated or
+substituted download stops rather than becoming a guest that behaves oddly. For a
+room with no internet, put the two files on a memory stick and pass
+``--assets D:\``.
+
+### What to expect
+
+About a minute to boot the guest, and roughly a minute per session after that.
+The **first** run on a new project spends about ten more minutes extracting that
+project's Linux libraries on an emulated CPU; later runs skip it, and the guest is
+left running between sessions so a lesson pays it once.
+
+Full instructions, wiring, measurements and troubleshooting: [SETUP.md](https://github.com/JosephTLockwood/canable-bench/blob/main/SETUP.md)
 
 Built from ``$commit``.
 "@ | Set-Content -LiteralPath $notes -Encoding UTF8
 Ok "release notes -> $notes"
 
 # ----------------------------------------------------------------- ship -----
+if ($CheckOnly) {
+  # Deleted, not left lying about. It compiles, it runs, it prints a version, and
+  # it will refuse to install anything because its checksums are sixty-four
+  # zeroes - so the one thing it must never do is get mistaken for a release and
+  # handed to somebody. Everything worth knowing from this build has already been
+  # printed above.
+  Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+  Write-Host ""
+  Write-Host "########################################################" -ForegroundColor Green
+  Write-Host "#  -CheckOnly: it compiles, the payload is whole, and the"  -ForegroundColor Green
+  Write-Host "#  exe has been deleted because it cannot verify a download."  -ForegroundColor Green
+  Write-Host "#"                                                       -ForegroundColor Green
+  Write-Host "#  For a real one, build the guest first (needs /dev/kvm):" -ForegroundColor Green
+  Write-Host "#     sudo vm/build-image.sh"                            -ForegroundColor Green
+  Write-Host "#     vm/trim-qemu.sh --from <extracted qemu>"           -ForegroundColor Green
+  Write-Host "#     .\tools\build-release.ps1 -Version vX.Y.Z -VmAssets <dir>" -ForegroundColor Green
+  Write-Host "########################################################" -ForegroundColor Green
+  exit 0
+}
+
 if (-not $Publish) {
   Write-Host ""
   Write-Host "########################################################" -ForegroundColor Green
   Write-Host "#  built $exe"                                            -ForegroundColor Green
-  if ($vmExe) {
-    Write-Host "#        $vmExe"                                        -ForegroundColor Green
-    Write-Host "#  and will upload bench.qcow2 and qemu.zip with them"   -ForegroundColor Green
+  if ($vmAssetFiles.Count) {
+    Write-Host "#  and will upload bench.qcow2 and qemu.zip with it"     -ForegroundColor Green
   }
   Write-Host "#  publish it with:"                                      -ForegroundColor Green
   $pub = "#     .\tools\build-release.ps1 -Version $Version -Publish"
@@ -403,6 +415,7 @@ if (-not $Publish) {
 Head "publish"
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "gh is not on PATH - install the GitHub CLI, or upload $exe by hand" }
 if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -Version, e.g. -Version v0.3.0" }
+if ($CheckOnly) { Fail "-CheckOnly builds an exe with placeholder checksums. It cannot be published." }
 
 # Order matters, and it is the one thing in this section worth getting right. The
 # vm installer downloads bench.qcow2 and qemu.zip from THIS release, so those two
@@ -410,9 +423,7 @@ if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -
 # is what people see first. Uploading everything in one `gh` call makes the whole
 # release appear at once instead of leaving a window in which the installer is
 # downloadable and the thing it needs is not.
-$upload = @($exe)
-if ($vmExe) { $upload += $vmExe }
-$upload += $vmAssetFiles
+$upload = @($exe) + $vmAssetFiles
 
 gh release view $Version --repo $Slug 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {
@@ -426,8 +437,4 @@ if ($LASTEXITCODE -eq 0) {
   if ($LASTEXITCODE -ne 0) { Fail "release create failed" }
 }
 Ok "published $Version"
-if (-not $vmExe) {
-  Warn "this release has no school-computer installer. Anyone following the"
-  Warn "'School computers' section of SETUP.md will find nothing to download."
-}
 gh release view $Version --repo $Slug --json url --jq .url

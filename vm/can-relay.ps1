@@ -99,11 +99,13 @@ if ($Com -eq 'auto') {
   } else {
     $all = @([System.IO.Ports.SerialPort]::GetPortNames())
     $seen = if ($all.Count) { $all -join ', ' } else { '(none)' }
-    # The first thing to check on a machine that has BOTH backends, because it is
-    # by far the likeliest cause there and the symptom is identical to "unplugged":
-    # a `-Backend wsl` session earlier in the day handed this adapter to WSL with
-    # usbipd, and while WSL holds it Windows has no COM port for it at all. A
-    # school PC has no usbipd and cannot reach this branch.
+    # Checked first on a developer machine, because the symptom is identical to
+    # "unplugged" and the cause is not obvious: if anything on this machine has
+    # ever handed the adapter to WSL with usbipd, Windows has no COM port for it
+    # at all until it is handed back. The bench itself never does this - it is a
+    # leftover from the WSL backend this edition replaced, or from someone using
+    # the adapter under Linux for something else. A school PC has no usbipd and
+    # cannot reach this branch.
     $lent = ''
     if (Get-Command usbipd -ErrorAction SilentlyContinue) {
       $eapWas = $ErrorActionPreference
@@ -117,8 +119,8 @@ if ($Com -eq 'auto') {
     }
     if ($lent) {
       Fail ("the CANable is attached to WSL, so Windows cannot see it.`n" +
-            "          A -Backend wsl session claimed it with usbipd, and this backend needs`n" +
-            "          it back as a COM port. Hand it over:`n`n" +
+            "          Something claimed it with usbipd, and the bench needs it back as a`n" +
+            "          COM port. Hand it over:`n`n" +
             "            usbipd detach --busid $lent`n`n" +
             "          Then run the bench again. (No administrator needed for a detach.)")
     }
@@ -163,7 +165,7 @@ function Start-Relay ([string]$comPort, [int]$tcpPort) {
     # exactly one connection and never releases a dead one, so a relay that is
     # killed and replaced leaves QEMU's end in CloseWait, refusing the
     # replacement, with the CAN path silently dead until the VM itself restarts.
-    # lib\Backend.ps1 therefore adopts a running relay instead of starting a
+    # lib\Benchd.ps1 therefore adopts a running relay instead of starting a
     # second, and stops one only when the VM stops. See the chardev note in
     # start-vm.ps1 for why the roles are not simply swapped.
     $tcp = New-Object System.Net.Sockets.TcpClient

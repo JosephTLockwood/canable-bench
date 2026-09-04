@@ -1,0 +1,78 @@
+# Checks that canable-bench still builds and that its scripts still parse.
+#
+# WHY THIS DOES NOT CUT RELEASES
+#
+# It cannot. A real canable-bench-setup.exe carries the SHA-256 of a Linux guest
+# image and of a trimmed QEMU, and neither can be produced here: the image is
+# built by booting a VM under KVM, which a GitHub runner does not offer, and it
+# is 800 MB, which is not a thing to generate and upload on every tag.
+#
+# So a release is published by hand, once, from a machine with /dev/kvm:
+#
+#     sudo vm/build-image.sh                        # -> out/bench.qcow2
+#     vm/trim-qemu.sh --from <extracted qemu>       # -> out/qemu.zip
+#     .\tools\build-release.ps1 -Version v0.4.0 -Publish -VmAssets <out>
+#
+# What CI can still do is catch the two ways that goes wrong hours later: the
+# installer's C# stopped compiling, or a file was renamed and dropped out of the
+# payload. `-CheckOnly` builds the exe with placeholder checksums to prove both,
+# then deletes it - what it produces would refuse to install anything, which is
+# the correct outcome for a build with no real assets behind it.
+name: checks
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # No setup step on purpose: build-release.ps1 compiles with the .NET
+      # Framework compiler that ships inside Windows, so this needs nothing
+      # installed.
+      - name: Build the installer and check the payload
+        shell: pwsh
+        run: |
+          $v = "v0.0.0-dev+$($env:GITHUB_SHA.Substring(0,7))"
+          ./tools/build-release.ps1 -Version $v -CheckOnly
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The guest scripts run in the Linux guest, so their syntax is checked on
+      # Linux. A typo here does not surface until a student is three minutes into
+      # a boot, which is the worst place to find it.
+      - name: bash -n the guest scripts
+        run: for f in guest/*.sh vm/*.sh; do bash -n "$f" || exit 1; done
+
+      - name: Shell scripts are LF
+        run: |
+          # A CRLF shebang makes the kernel look for "/bin/bash\r". .gitattributes
+          # pins these to LF; this is the check that the pin is still working.
+          if grep -rlU $'\r' guest/*.sh vm/*.sh guest/benchd.py; then
+            echo "the files above have CR bytes in them"; exit 1
+          fi
+
+      - name: Compile benchd.py
+        run: python3 -m py_compile guest/benchd.py
+
+      - name: Parse the PowerShell
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in @('run-bench.ps1', 'install-vscode.ps1', 'lib/Benchd.ps1',
+                           'vm/start-vm.ps1', 'vm/can-relay.ps1', 'tools/build-release.ps1')) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f), [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $bad++; Write-Host "::error file=$f::$($errors[0].Message)" }
+            else { Write-Host "ok  $f" }
+          }
+          if ($bad) { throw "$bad file(s) do not parse" }

@@ -8,7 +8,7 @@
 
     Ctrl+Shift+P  ->  WPILib: CAN Simulate Robot Code
 
-  setup.ps1 calls this. Run it again yourself after a WPILib upgrade:
+  Nothing calls this for you - run it once, and again after a WPILib upgrade:
 
     C:\path\to\canable-bench\install-vscode.ps1
 
@@ -337,6 +337,6 @@ Ok "restart VS Code, then: Ctrl+Shift+P"
 Say ""
 Say "    WPILib: CAN Simulate Robot Code                        run on real hardware"
 Say "    WPILib: CAN Bench: Tuner X only (no robot code...)      Tuner X, bus armed"
-Say "    WPILib: CAN Bench: Verify the rig (no GUI, no motion)   the smoke test"
+Say "    WPILib: CAN Bench: Verify the rig (no driver station...)  the smoke test"
 Say ""
 Say "Ctrl-C in that terminal is the clean way to stop the robot."

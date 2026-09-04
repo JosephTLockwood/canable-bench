@@ -4,9 +4,9 @@
   WSL, no Hyper-V and no administrator.
 
 .DESCRIPTION
-  This is the school-computer half of canable-bench. Everything the WSL backend
-  does by running `wsl.exe -- bash -c` happens here inside an emulated guest
-  instead, reached over a handful of forwarded TCP ports.
+  This is where the bench actually runs. Everything Linux-side - bringing up
+  SocketCAN, staging natives, compiling and running the robot program - happens
+  inside this guest, reached over a handful of forwarded TCP ports.
 
   Nothing this script does needs a privilege a student does not have. QEMU is a
   plain user-mode executable; the guest runs in pure software emulation, so no
@@ -191,8 +191,8 @@ function Stop-Vm ($vm) {
   # relay restarted under a live guest can never be accepted again (see the
   # chardev note below). Here the socket it was talking to is going away too, so
   # this is the one safe moment - and it matters, because until it exits the relay
-  # holds the CANable's COM port and a -Backend wsl session could not claim the
-  # adapter at all.
+  # holds the CANable's COM port open, so nothing else on the machine can use
+  # the adapter either.
   $stopped = 0
   foreach ($p in @(Get-Process powershell -ErrorAction SilentlyContinue)) {
     if ($p.Id -eq $PID) { continue }
@@ -388,7 +388,7 @@ $qemuArgs += @(
   #   reported "bus is SILENT" and the adapter would not answer a version query.
   #
   # So THE RELAY LIVES AS LONG AS THE VM DOES. Nothing restarts it between
-  # sessions: lib\Backend.ps1 adopts a running one, and only -Stop here takes it
+  # sessions: lib\Benchd.ps1 adopts a running one, and only -Stop here takes it
   # down, because by then the socket it was talking to is going away too.
   #
   # Inverting it - QEMU as a client with reconnect-ms, the relay listening - would

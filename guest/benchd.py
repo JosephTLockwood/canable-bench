@@ -7,11 +7,11 @@ Run by systemd inside the QEMU guest; not normally started by hand.
 
 WHY THIS EXISTS
 
-On the WSL backend, run-bench.ps1 does everything by running `wsl.exe -- bash -c`:
-it has a shell inside Linux, so it copies files with cp, brings the bus up by
-calling bench-up.sh, and launches the robot by calling run-robot.sh. Inside a QEMU
-guest there is no such door. There is a NAT'd network with a handful of forwarded
-ports and nothing else - no shared filesystem, no `wsl.exe`, and (on a locked
+This bench used to run in WSL, where the launcher had a shell inside Linux: it
+copied files with cp, brought the bus up by calling bench-up.sh, and launched the
+robot by calling run-robot.sh, all through `wsl.exe -- bash -c`. That door does
+not exist here. A QEMU guest has a NAT'd network with a handful of forwarded ports
+and nothing else - no shared filesystem, no shell to reach into, and (on a locked
 school PC) no ssh client that PowerShell 5.1 can be sure of.
 
 So the door is an HTTP port. Everything run-bench.ps1 used to do with `bash -c` it
@@ -44,7 +44,7 @@ session ends the arm with it:
   * a second /run refuses while one is live rather than racing it onto the bus;
   * killing this daemon, or powering the VM off, takes the JVM with it.
 
-None of that is new machinery. It is the same set of stops the WSL backend has,
+None of that is new machinery. It is the same set of stops the bench always had,
 reached through a socket instead of a terminal.
 """
 
@@ -88,10 +88,10 @@ SESSION_LOG = BENCH + "/benchd-session.log"
 # gets here - this list is the second gate, not the first.
 #
 # src/main/deploy is on it for a reason worth stating: run-robot.sh launches with
-# the working directory set to the student's own repo on the WSL backend, so
-# Filesystem.getDeployDirectory() resolves exactly as it does in a desktop
-# simulation. There is no repo inside this guest, so the files have to come across
-# or a project that reads a deploy file would fail on the VM and nowhere else.
+# the working directory set to this tree, so Filesystem.getDeployDirectory()
+# resolves as it does in a desktop simulation. There is no repo inside this guest
+# and no host mount to read one through, so a project that reads a deploy file
+# would find nothing unless those files travel over this endpoint.
 ALLOWED = (
     "build.gradle",
     "settings.gradle",
@@ -323,11 +323,11 @@ def shell_quote(value):
 def bus_report():
     """What bench-up.sh wrote about the wire, parsed for the launcher.
 
-    The same three fields run-bench.ps1 reads off /opt/bench/bus-report on the WSL
-    backend - how many frames answered, on which interface, during which run.
-    Carried here so the launcher can ask the identical question of either backend
-    and apply the identical rule: a report from another bring-up is not evidence
-    about this one.
+    Three fields - how many frames answered, on which interface, during which
+    run - carried out to the launcher so it can apply the rule that matters: a
+    report from another bring-up is not evidence about this one. Without the run
+    id, "we checked the wire" and "we found a report about a different bring-up"
+    look identical, and only one of them is a reason to trust a pass.
     """
     out = {}
     try:
@@ -342,13 +342,12 @@ def bus_report():
 
 
 def build_script(mode, bus, port, arm_minutes, force_natives, run_seconds, can_tty,
-                 run_id, pads):
+                 run_id):
     """One step of a session, written out as a bash script.
 
     ONE step, and that is the whole design of this function. The launcher calls
-    the same three phases in the same order on both backends - bring the bus up,
-    stage, launch - and each mode here does exactly its own phase and nothing
-    else:
+    three phases in order - bring the bus up, stage, launch - and each mode here
+    does exactly its own phase and nothing else:
 
         up      bench-up.sh: the CAN interface, and the bus report
         stage   the CTRE hardware natives, then stage.sh
@@ -375,49 +374,48 @@ def build_script(mode, bus, port, arm_minutes, force_natives, run_seconds, can_t
     """
     q = shell_quote
     run_id = run_id or ("vm-%d" % int(time.time()))
-    # 'up' stops after the bring-up, and exists so the VM backend can walk the
-    # same four steps in the same order as the WSL one rather than collapsing them
-    # into a single opaque call. That order is what puts "nothing is talking on
-    # this bus" on the screen BEFORE the Gradle bill is paid and before a robot
-    # starts, which is where somebody can still do something about it.
+    # 'up' stops after the bring-up rather than folding it into the launch, and
+    # that split is what puts "nothing is talking on this bus" on the screen
+    # BEFORE the Gradle bill is paid and before a robot starts - which is where
+    # somebody can still do something about it.
+    #
     # The preamble every mode shares, and nothing more than a preamble.
     lines = [
         "set -u",
         # Everything, including stderr, into the one stream this daemon captured.
         "exec 2>&1",
-        # Empty on a machine where the adapter really is a USB device - which is
-        # the WSL bench, where this daemon is developed and tested against the
-        # same hardware. bench-up.sh then discovers /dev/ttyACM* the way it always
-        # has. In the QEMU guest there is no USB bus and the CANable arrives as a
-        # virtio console, so the launcher names it here.
+        # /dev/hvc0 in the guest, where the CANable never leaves Windows and its
+        # COM port is relayed into a virtio console. Overridable because nothing
+        # here can tell a CAN adapter from any other tty, so the caller naming it
+        # explicitly is the promise that makes the slcan path safe.
         ("export BENCH_CAN_TTY=%s" % q(can_tty)) if can_tty else "# no CAN console override; bench-up.sh will discover the adapter",
         # Everything below this line runs partly as root and partly as the bench
         # user, and the robot itself runs as frc with its working directory in the
         # project tree - so a tree still owned by root would be a robot that
-        # cannot write its own networktables.json. Cheap, and it removes a whole
-        # class of "works on WSL, fails in the VM" from consideration.
+        # cannot write its own networktables.json.
         "chown -R frc:frc %s %s 2>/dev/null || true" % (q(PROJECT), q(INCOMING)),
         "",
     ]
 
     if mode == "up":
         lines += [
-            "# no heading here: run-bench.ps1 prints one on both backends, and two",
-            "# would read as two bring-ups rather than one reported twice.",
-            "BENCH_RUN_ID=%s BENCH_PADS=%d %s/bench-up.sh %s || { echo '   [FAIL] bring-up failed'; exit 11; }"
-            % (q(run_id or "vm"), pads, BENCH, q(bus)),
+            "# no heading here: run-bench.ps1 prints one, and two would read as",
+            "# two bring-ups rather than one reported twice.",
+            "BENCH_RUN_ID=%s %s/bench-up.sh %s || { echo '   [FAIL] bring-up failed'; exit 11; }"
+            % (q(run_id or "vm"), BENCH, q(bus)),
         ]
         return "\n".join(lines) + "\n"
 
     if mode == "stage":
         lines += [
-            # PROJECT_WIN is what setup.sh globs for the Phoenix6 vendordep, and
-            # the name is a leftover from the WSL backend where it really was a
-            # Windows path under /mnt/c. Here it is the tree benchd was handed -
-            # the same files, arriving over a socket instead of a drive mount.
+            # natives.sh reads the Phoenix version out of the vendordep in the
+            # pushed project and downloads the matching linuxx86-64 hardware
+            # libraries from CTRE. It is all that survives of a 393-line setup.sh
+            # whose other job - packages, a JDK, kernel modules - the guest image
+            # now does once, in advance, for every machine.
             "echo '== phoenix hardware natives'",
-            "BENCH_FORCE_NATIVES=%d PROJECT_WIN=%s %s/setup.sh --natives-only || { echo '   [FAIL] could not fetch the CTRE hardware natives'; exit 12; }"
-            % (1 if force_natives else 0, q(PROJECT), BENCH),
+            "BENCH_FORCE_NATIVES=%d %s/natives.sh %s || { echo '   [FAIL] could not fetch the CTRE hardware natives'; exit 12; }"
+            % (1 if force_natives else 0, BENCH, q(PROJECT)),
             "",
             "# see the note in the 'up' branch: the launcher owns this heading.",
             "sudo -u frc BENCH_FORCE_NATIVES=%d %s/stage.sh %s %s || { echo '   [FAIL] staging failed'; exit 13; }"
@@ -427,7 +425,7 @@ def build_script(mode, bus, port, arm_minutes, force_natives, run_seconds, can_t
 
     if mode == "webds":
         env = [
-            "WEBDS=1",
+            "MODE=webds",
             "BENCH_BUS=%s" % q(bus),
             "BENCH_WEBDS_PORT=%d" % port,
             # 0.0.0.0, and not because loopback is not good enough. QEMU's port
@@ -446,7 +444,7 @@ def build_script(mode, bus, port, arm_minutes, force_natives, run_seconds, can_t
     elif mode == "tuner":
         lines += [
             "echo '== tuner X server, bus ARMED'",
-            "exec sudo -u frc TUNER=1 BENCH_BUS=%s BENCH_TUNER_MINUTES=%d BENCH_CWD=%s %s/run-robot.sh"
+            "exec sudo -u frc MODE=tuner BENCH_BUS=%s BENCH_TUNER_MINUTES=%d BENCH_CWD=%s %s/run-robot.sh"
             % (q(bus), arm_minutes, q(PROJECT), BENCH),
         ]
     elif mode == "smoke":
@@ -460,14 +458,15 @@ def build_script(mode, bus, port, arm_minutes, force_natives, run_seconds, can_t
         # mid-run and steps backwards, so a duration measured on it comes out
         # short and a healthy rig gets failed for dying early.
         #
-        # Two commands rather than one echo with a $(...) in it. A command
-        # substitution inside a string handed through `wsl.exe -- bash -c` arrives
-        # emptied, so the WSL backend cannot write this line that way - and the
-        # two backends printing the stamp differently is exactly the kind of
-        # difference that makes one of them fail for reasons nobody can see.
+        # Two commands rather than one echo with a $(...) in it. That shape is a
+        # leftover with a good reason behind it: the launcher used to write the
+        # same line through `wsl.exe -- bash -c`, where a command substitution
+        # inside the string arrives EMPTIED. It stays because a printf and a cut
+        # are no worse, and because the next thing to carry this line somewhere
+        # awkward will hit the same class of problem.
         lines += [
             "# the launcher's own heading says this; see the 'up' branch.",
-            "sudo -u frc NOGUI=1 BENCH_RUN_SECONDS=%d BENCH_CWD=%s %s/run-robot.sh"
+            "sudo -u frc MODE=smoke BENCH_RUN_SECONDS=%d BENCH_CWD=%s %s/run-robot.sh"
             % (run_seconds or 25, q(PROJECT), BENCH),
             "printf 'robot ended at '",
             "cut -d' ' -f1 /proc/uptime",
@@ -811,7 +810,6 @@ class Handler(BaseHTTPRequestHandler):
         port = self.int_query("port", 5809)
         arm = self.int_query("arm", 30)
         seconds = self.int_query("seconds", 0)
-        pads = self.int_query("pads", 0)
         # The launcher's own id for this session. bench-up.sh stamps it into the
         # bus report, and the launcher then refuses to read a report that carries
         # somebody else's id - which is how "we checked the wire" is kept apart
@@ -819,9 +817,6 @@ class Handler(BaseHTTPRequestHandler):
         run_id = self.query("runid", "") or ""
         if not re.fullmatch(r"[A-Za-z0-9._-]{0,40}", run_id):
             self.text(400, "runid may only be letters, digits, dot, dash, underscore")
-            return
-        if pads is None or not 0 <= pads <= 6:
-            self.text(400, "pads= must be 0-6")
             return
         if port is None or not 1 <= port <= 65535:
             self.text(400, "port= must be 1-65535")
@@ -847,7 +842,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         force = self.query("force", "0") == "1"
         script = build_script(mode, bus, port, arm, force, seconds, self.server.can_tty,
-                              run_id, pads)
+                              run_id)
         if script is None:
             self.text(400, "unknown mode %r - use up, stage, webds, tuner or smoke" % mode)
             return

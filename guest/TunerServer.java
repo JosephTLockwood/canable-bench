@@ -85,8 +85,9 @@ public final class TunerServer {
     }
     final String busName = args[0];
 
-    // 0 means "stay armed until Ctrl-C". Validated on the Windows side too, but
-    // this program can be run by hand and must never read a typo as "forever".
+    // 0 means "stay armed until it is stopped". Validated by the launcher too,
+    // but this program can be run by hand and must never read a typo as
+    // "forever".
     long armMinutes = 30;
     if (args.length > 1) {
       try {
@@ -121,9 +122,10 @@ public final class TunerServer {
     }
 
     // The Enable button, without the button. libhalsim_gui writes this same
-    // control word; nothing else in a normal run does, which is why -NoGui can
-    // never enable anything. Written once here so the state is already true
-    // before the bus opens, and again in the loop below.
+    // control word, and this bench has no display for it to open on - so this is
+    // the only thing in the process that can enable an actuator. Written once
+    // here so the state is already true before the bus opens, and again in the
+    // loop below.
     DriverStationSim.setDsAttached(true);
     DriverStationSim.setEStop(false);
     DriverStationSim.setEnabled(true);
@@ -147,7 +149,7 @@ public final class TunerServer {
     // Disarming on the way out is what this hook is for, but it is worth being
     // precise about what actually protects you, because it is not this hook. The
     // enable is a 100 ms lease: anything that stops this process - Ctrl-C, a
-    // closed terminal, SIGKILL, wsl --shutdown, a JVM segfault - takes the
+    // closed terminal, SIGKILL, the VM powering off, a JVM segfault - takes the
     // actuators down within a tenth of a second whether or not a line of Java
     // gets to run. The hook only makes the terminal say so.
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {

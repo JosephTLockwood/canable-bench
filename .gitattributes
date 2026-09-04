@@ -1,23 +1,25 @@
-# The .sh files are copied into WSL and executed there. A CRLF shebang makes the
-# kernel look for an interpreter called "/bin/bash\r", which fails as
-# "bad interpreter: No such file or directory". The harness strips CRs on the way
-# in as a belt-and-braces measure, but a fresh clone should be correct on disk so
-# that running one of them by hand also works.
+# Normalise everything on the way in, then pin the files where the line ending is
+# not a matter of taste. This line goes FIRST: git takes the last rule that sets a
+# given attribute, and `text=auto` sets `text` without touching `eol`, so it would
+# quietly outrank the `text` half of every rule below it if it came last.
+*     text=auto
+
+# The .sh files are copied into the Linux guest and executed there. A CRLF shebang
+# makes the kernel look for an interpreter called "/bin/bash\r", which fails as
+# "bad interpreter: No such file or directory". The installer's payload check
+# rejects a CRLF shebang too, but a fresh clone should be correct on disk so that
+# reading or running one by hand also works.
 *.sh  text eol=lf
+
+# benchd.py runs in the guest, started by the guest's own python3. Same trap.
+*.py  text eol=lf
+
+# BenchDS.java and TunerServer.java are copied into the guest and compiled there
+# at launch. javac does not mind CRLF the way a shebang does, but a file that
+# arrives byte-identical is one fewer difference to think about when something is
+# wrong.
+*.java text eol=lf
 
 # PowerShell is happy either way; keep it native to Windows since that is the only
 # place these run.
 *.ps1 text eol=crlf
-
-# Prebuilt kernel modules: never touch these.
-*.ko  binary
-
-*     text=auto
-
-# padd.py is copied into WSL and run there. Same CRLF trap as the shell scripts.
-*.py  text eol=lf
-
-# TunerServer.java is copied into WSL and compiled there at launch. javac does
-# not mind CRLF the way a shebang does, but a file that arrives byte-identical is
-# one fewer difference to think about when something is wrong.
-*.java text eol=lf

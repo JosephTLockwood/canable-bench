@@ -18,23 +18,37 @@ DEPS="${DEPS:-$BENCH/deps}"     # source-less gradle project (we only read vendo
 LIB="${LIB:-$BENCH/hwlib}"      # what we build and hand to java.library.path
 HWSRC="${HWSRC:-$BENCH/hwnative}"
 JAR="${JAR:-$BENCH/run/robot.jar}"
-NOGUI="${NOGUI:-0}"
-# TUNER=1 launches TunerServer.java instead of the robot jar: a Phoenix
-# diagnostics server and an enable signal, and no robot code at all. Everything
-# above the launch - the version drift gate, the SocketCAN identity test, the ABI
-# parity check, the session lock, the overlay and its verification - is the same
-# work in both modes, and deliberately so. A mode that arms a bus with nothing
-# watching it is the LAST place to start trusting an unverified library set.
-TUNER="${TUNER:-0}"
-# WEBDS=1 launches BenchDS.java, which runs the student's jar exactly as the
-# normal mode does but puts Enable, the OpMode picker and the gamepads on a web
-# page instead of in the Simulation GUI. It is the mode for a machine where the
-# GUI cannot open - a headless VM, which is the whole point of the school-computer
-# edition - and it is what makes -NoGui's "no Enable, ever" stop being the only
-# alternative to a window.
-WEBDS="${WEBDS:-0}"
-# Which bus the server opens, and how long it stays armed. Both come from
-# run-bench.ps1, which has already resolved the name out of the project's source.
+
+# WHICH OF THE THREE THINGS THIS LAUNCHES.
+#
+#   webds  the student's jar, with Enable, the OpMode picker, the log and the
+#          gamepads on a web page. The normal mode, and the default.
+#   tuner  TunerServer.java and no robot code at all: a Phoenix diagnostics
+#          server and an enable signal, so Tuner X's Control tab can drive a
+#          device with no Enable to press anywhere.
+#   smoke  the student's jar with NO driver station of any kind, bounded in time.
+#          Nothing can enable it, so nothing can move: it proves the rig.
+#
+# Everything above the launch - the version drift gate, the SocketCAN identity
+# test, the ABI parity check, the session lock, the overlay and its verification -
+# is the same work in all three, and deliberately so. A mode that arms a bus with
+# nothing watching it is the LAST place to start trusting an unverified library
+# set.
+#
+# There used to be a fourth, and its absence is the whole shape of this bench: a
+# launch into the WPILib Simulation GUI. This guest is headless, libhalsim_gui
+# cannot initialise without a display and takes the JVM with it when it fails, so
+# the GUI is not a mode that was dropped - it is one that cannot exist here. The
+# web driver station is what replaced it, and it is why NO mode below loads a
+# halsim extension at all: the only other one, halsim_ds_socket, is a stub that
+# binds no port (see SETUP.md).
+MODE="${MODE:-webds}"
+case "$MODE" in
+  webds|tuner|smoke) ;;
+  *) echo "" >&2; echo "   [FAIL] MODE='$MODE' is not one of webds, tuner, smoke." >&2; exit 2 ;;
+esac
+# Which bus the server opens, and how long it stays armed. Both come from the
+# launcher, which has already resolved the name out of the project's source.
 TUNER_BUS="${BENCH_BUS:-}"
 TUNER_MINUTES="${BENCH_TUNER_MINUTES:-30}"
 # The port the web driver station listens on, and the file it tails to fill the
@@ -42,16 +56,16 @@ TUNER_MINUTES="${BENCH_TUNER_MINUTES:-30}"
 # not one of the ones already spoken for here (5810 NetworkTables, 1250 Phoenix).
 WEBDS_PORT="${BENCH_WEBDS_PORT:-5809}"
 WEBDS_LOG="${BENCH_WEBDS_LOG:-$BENCH/webds.log}"
-# Which address the driver station listens on. Loopback here, because under WSL
-# that is enough - Windows reaches it through WSL2's localhost relay - and it is
-# the address nothing on the network can dial. The QEMU backend overrides it to
-# 0.0.0.0, because slirp's port forward addresses the guest's own IP and cannot
-# reach the guest's loopback at all; that guest network exists only inside the
-# QEMU process, so the wildcard there is reachable from less than this is.
-WEBDS_BIND="${BENCH_WEBDS_BIND:-127.0.0.1}"
-# The robot runs with its working directory set to the student's own repo on the
-# Windows side, so simgui layout, networktables.json and src/main/deploy resolve
-# exactly as they do for a normal desktop simulation. Falls back to the bench.
+# Which address the driver station listens on. The wildcard, and that is not a
+# weakening: QEMU's port forward addresses the GUEST'S OWN IP, so nothing outside
+# this guest can reach its loopback at all and a loopback bind would be a driver
+# station Windows could never open. The only network this guest has is a private
+# slirp NAT that exists inside one QEMU process on one machine, so the wildcard
+# here is reachable from strictly less than a loopback bind would be on the host.
+WEBDS_BIND="${BENCH_WEBDS_BIND:-0.0.0.0}"
+# The robot's working directory. benchd points it at the pushed project tree, so
+# networktables.json and src/main/deploy resolve where the student's code expects
+# them; falls back to the bench if this is run by hand.
 RUNDIR="${BENCH_CWD:-$BENCH/run}"
 
 ok()   { echo "   [ok]   $*"; }
@@ -62,42 +76,35 @@ die()  { echo "" >&2; echo "   [FAIL] $*" >&2; exit 1; }
 JH="$(cat $BENCH/JAVA_HOME 2>/dev/null)"
 [ -x "${JH:-}/bin/java" ] || JH=/opt/jdk25
 [ -x "$JH/bin/java" ] || JH="$(dirname "$(dirname "$(readlink -f "$(command -v java 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" 2>/dev/null)"
-[ -x "${JH:-}/bin/java" ] || die "no JDK found - run setup.ps1"
-# The tuner server is a single-file SOURCE program - the JDK compiles it in
-# memory at launch - so this mode needs a compiler where the robot mode needs
-# only a runtime. Checked here rather than discovered at the exec, because
-# `java Foo.java` on a JRE fails with a message about the file rather than about
-# the missing compiler.
-if [ "$TUNER" = "1" ] && [ ! -x "$JH/bin/javac" ]; then
-  die "no javac in $JH - the Tuner X server is compiled at launch and this
-          looks like a JRE rather than a JDK. Re-run setup.ps1."
+[ -x "${JH:-}/bin/java" ] || die "no JDK found in this guest, which should be impossible -
+          the image bakes one in and records its path in $BENCH/JAVA_HOME.
+          Throw the guest disk away and start again:  vm\\start-vm.ps1 -Reset"
+# Both the tuner server and the driver station are single-file SOURCE programs -
+# the JDK compiles them in memory at launch - so those modes need a compiler where
+# the smoke test needs only a runtime. Checked here rather than discovered at the
+# exec, because `java Foo.java` on a JRE fails with a message about the file
+# rather than about the missing compiler.
+if [ "$MODE" != "smoke" ] && [ ! -x "$JH/bin/javac" ]; then
+  die "no javac in $JH - $MODE is compiled at launch and this looks like a JRE
+          rather than a JDK. The image installs openjdk-25-jdk-headless, so a
+          guest without javac is a guest whose disk is damaged:
+          vm\\start-vm.ps1 -Reset"
 fi
-if [ "$WEBDS" = "1" ] && [ ! -x "$JH/bin/javac" ]; then
-  die "no javac in $JH - the web driver station is compiled at launch and this
-          looks like a JRE rather than a JDK. Re-run setup.ps1."
-fi
-if [ "$TUNER" = "1" ] && [ "$WEBDS" = "1" ]; then
-  # Two different programs, one exec. TUNER runs no robot code at all and WEBDS
-  # exists to run it, so there is no reading of "both" that means anything, and
-  # silently preferring one would arm a bus in a mode nobody asked for.
-  die "TUNER=1 and WEBDS=1 together - those are two different programs.
-          -TunerOnly runs no robot code; -WebDS runs yours. Pick one."
-fi
-if [ "$TUNER" = "1" ] && [ -z "$TUNER_BUS" ]; then
-  die "TUNER=1 with no BENCH_BUS - nothing said which bus to open.
+if [ "$MODE" = "tuner" ] && [ -z "$TUNER_BUS" ]; then
+  die "MODE=tuner with no BENCH_BUS - nothing said which bus to open.
           Launch this through run-bench.ps1 -TunerOnly, which resolves the name
           out of your own source."
 fi
-if [ "$WEBDS" = "1" ]; then
+if [ "$MODE" = "webds" ]; then
   # The web driver station does not open the bus - the robot program does - but it
   # reports the interface's own frame counters, straight out of
   # /sys/class/net/<bus>/statistics, and those are the only numbers on that page
   # which come from the wire rather than from something the bench believes. A
   # status pane that cannot fetch them would show a healthy-looking dash.
-  [ -n "$TUNER_BUS" ] || die "WEBDS=1 with no BENCH_BUS - nothing said which interface
+  [ -n "$TUNER_BUS" ] || die "MODE=webds with no BENCH_BUS - nothing said which interface
           the status pane should be counting frames on.
-          Launch this through run-bench.ps1 -WebDS, which resolves the name out
-          of your own source."
+          Launch this through run-bench.ps1, which resolves the name out of your
+          own source."
   case "$WEBDS_PORT" in
     ''|*[!0-9]*)
       die "BENCH_WEBDS_PORT='$WEBDS_PORT' is not a whole number.
@@ -106,7 +113,7 @@ if [ "$WEBDS" = "1" ]; then
   [ "$WEBDS_PORT" -ge 1 ] && [ "$WEBDS_PORT" -le 65535 ] \
     || die "BENCH_WEBDS_PORT=$WEBDS_PORT is outside 1-65535."
 fi
-if [ "$TUNER" = "1" ]; then
+if [ "$MODE" = "tuner" ]; then
   case "$TUNER_MINUTES" in
     ''|*[!0-9]*)
       die "BENCH_TUNER_MINUTES='$TUNER_MINUTES' is not a whole number of minutes.
@@ -124,12 +131,13 @@ fi
 # cannot run is a gate that failed. Guarding it here also keeps "the tool is
 # absent" separate from "the file will not parse" - the parse is silenced with
 # 2>/dev/null, so both leave the version empty and look identical, and only one
-# of them is fixed by touching the vendordep. python3 is in setup.sh's package
-# list; if it is not here, the machine is not set up.
+# of them is fixed by touching the vendordep. python3 is in the guest image's
+# package list; if it is not here, this guest's disk is damaged.
 command -v python3 >/dev/null 2>&1 \
   || die "python3 is missing, so the Phoenix version drift check cannot run.
           Refusing to launch on natives nothing has verified.
-          Install it:  wsl -d Ubuntu-24.04 -u root -- apt-get install -y python3"
+          The image installs it, so a guest without it has a damaged disk:
+          vm\\start-vm.ps1 -Reset"
 
 # There must be exactly ONE Phoenix6 vendordep. This used to be `ls ... | head -1`,
 # which quietly took the alphabetically first of however many were present, and
@@ -190,8 +198,8 @@ if [ -n "$VDJ" ]; then
     # from a path that normally cannot run (this script runs as the bench user)
     # would only turn a clear stop into a confusing one.
     die "hardware natives are stale for Phoenix $WANT (on disk: ${HAVE:-none}).
-          Re-run setup.ps1 to fetch matching natives, or
-          run-bench.ps1 -RefreshNatives to force it."
+          The launcher refreshes these on every run, so this means the refresh
+          did not take. Try:  run-bench.ps1 -RefreshNatives"
   fi
 else
   # Not a warning. This is the gate that catches a Phoenix upgrade leaving stale
@@ -209,17 +217,17 @@ HWT="$HWSRC/tools/linux/x86-64/shared/libCTRE_PhoenixTools.so"
 # BOTH halves must exist. Overlaying only one leaves the hardware Phoenix6
 # talking to a simulation PhoenixTools, which is undefined behaviour.
 [ -r "$HW6" ] || die "hardware native missing: $HW6
-          Re-run setup.ps1"
+          The launcher fetches these on every run, so that step failed."
 [ -r "$HWT" ] || die "hardware native missing: $HWT
-          The tools archive did not extract as expected. Re-run setup.ps1."
+          The tools archive did not extract as expected - see the natives step above."
 
-[ -d "$JNI" ] || die "no linux natives at $JNI - run setup.ps1"
+[ -d "$JNI" ] || die "no linux natives at $JNI - staging did not run, or did not finish"
 SIM6="$JNI/libCTRE_Phoenix6_Sim.so"
 SIMT="$JNI/libCTRE_PhoenixTools_Sim.so"
 [ -r "$SIM6" ] || die "missing $SIM6 - the native extraction did not complete"
 [ -r "$SIMT" ] || die "missing $SIMT - the native extraction did not complete"
 
-if [ "$TUNER" = "1" ]; then
+if [ "$MODE" = "tuner" ]; then
   # The tuner server runs none of this jar. It is on the classpath as a LIBRARY
   # BUNDLE: the copy of Phoenix and WPILib that is known to match the natives
   # staged beside it, which is exactly the property a jar pulled from anywhere
@@ -232,13 +240,15 @@ if [ "$TUNER" = "1" ]; then
           the one thing guaranteed to be it. An old jar will do.
           Build one once:  .\\gradlew.bat shadowJar"
   [ -r "$BENCH/TunerServer.java" ] || die "no $BENCH/TunerServer.java
-          The bench did not finish copying itself into WSL. Re-run run-bench.ps1."
+          That file is baked into the guest image, so this disk is damaged:
+          vm\\start-vm.ps1 -Reset"
 else
   [ -r "$JAR" ] || die "no robot jar at $JAR
           Build on Windows first:  .\\gradlew.bat shadowJar"
-  if [ "$WEBDS" = "1" ]; then
+  if [ "$MODE" = "webds" ]; then
     [ -r "$BENCH/BenchDS.java" ] || die "no $BENCH/BenchDS.java
-          The bench did not finish copying itself into WSL. Re-run run-bench.ps1."
+          That file is baked into the guest image, so this disk is damaged:
+          vm\\start-vm.ps1 -Reset"
   fi
 fi
 
@@ -257,12 +267,12 @@ if grep -aq socketcan "$HWT"; then
 else
   die "$HWT contains no SocketCAN code.
           That is not CTRE's linux HARDWARE build - it cannot reach a CAN bus.
-          Re-run setup.ps1 to refetch the natives."
+          The launcher refetches them on every run, so that step failed."
 fi
 if grep -aq socketcan "$SIMT"; then
   die "$SIMT contains SocketCAN code, so it is NOT the pristine simulation build.
           Something has overwritten $JNI with hardware libraries, which makes the
-          ABI checks below meaningless. Delete $JNI and re-run setup.ps1."
+          ABI checks below meaningless. Reset the guest:  vm\\start-vm.ps1 -Reset"
 fi
 
 # --- ABI parity check ------------------------------------------------------
@@ -273,12 +283,13 @@ fi
 # Fatal if nm is missing, not a warning. This used to warn and carry on, which is
 # the worst of both: the half-swap gate silently does not run, and the smoke test's
 # summary filter does not even show the warning - so PASS gets printed for a launch
-# where nothing was ever checked. binutils is in setup.sh's package list; if it is
+# where nothing was ever checked. binutils is in the image's package list; if it is
 # not here, the machine is not set up.
 command -v nm >/dev/null 2>&1 \
   || die "nm is missing, so the JNI ABI parity check cannot run.
           Refusing to launch on an unverified library set.
-          Install it:  wsl -d Ubuntu-24.04 -u root -- apt-get install -y binutils"
+          The image installs it, so a guest without it has a damaged disk:
+          vm\\start-vm.ps1 -Reset"
 for pair in "Phoenix6:$HW6:$SIM6" "PhoenixTools:$HWT:$SIMT"; do
   name="${pair%%:*}"; rest="${pair#*:}"; hw="${rest%%:*}"; sm="${rest#*:}"
   n_hw=$(nm -D --defined-only "$hw" 2>/dev/null | grep -c ' T Java_')
@@ -322,27 +333,33 @@ done
 #
 # That is also why there is no cleanup path and no way to wedge the bench. The
 # kernel drops the lock when the last descriptor on it closes - normal exit,
-# Ctrl-C, `timeout` firing on the smoke test, SIGKILL, a closed terminal,
-# `wsl --shutdown`. A leftover lock FILE holds nothing at all. A PID file or a
+# `timeout` firing on the smoke test, SIGKILL, benchd signalling the process
+# group, the whole VM being powered off. A leftover lock FILE holds nothing at
+# all - which matters more here than it did before, because the guest's disk
+# survives between sessions and a stale lock file would survive with it. A PID
+# file or a
 # mkdir lock would need a cleanup trap, and a trap does not run on SIGKILL:
 # that is the design that strands a student behind a lock nobody holds.
 #
-# It lives under /opt/bench, on the VM's own ext4. Never on /mnt/c: flock across
-# the Windows drvfs mount does not mean what it says, and both sessions would
-# take it happily.
+# It lives under /opt/bench, on the guest's own ext4, which is the only kind of
+# filesystem it could live on here - there is no host mount in this guest at all.
+# That is worth stating because it used to be a real trap: on the WSL bench the
+# obvious place was /mnt/c, and flock across the Windows drvfs mount does not mean
+# what it says, so both sessions took it happily.
 LOCKFILE="$BENCH/hwlib.lock"
 # Fatal if flock is missing, and for a sharper reason than the usual one: here a
 # missing flock is not an absent feature, it is a WRONG ANSWER. The test below
 # cannot tell "held by someone else" (exit 1) from "command not found" (exit
 # 127), so without this gate a machine without flock would refuse every launch,
 # forever, with a message blaming a session that does not exist. util-linux is
-# an Essential package on Ubuntu, so it is deliberately not added to setup.sh's
+# an Essential package on Ubuntu, so it is deliberately not in the image's own
 # install list the way gawk and binutils are; if it has genuinely gone, the one
 # useful thing to do is say which thing has gone.
 command -v flock >/dev/null 2>&1 \
   || die "flock is missing, so nothing can stop a second session rewriting these
           libraries underneath this one. Refusing to launch unprotected.
-          Install it:  wsl -d Ubuntu-24.04 -u root -- apt-get install -y util-linux"
+          util-linux is Essential on Ubuntu, so its absence means a damaged disk:
+          vm\\start-vm.ps1 -Reset"
 # A failed redirection on `exec` may make bash report it and exit before the
 # `|| die` gets a say. Either way the session stops with the reason on screen,
 # which is the outcome that matters; this message is for the case where it does
@@ -351,7 +368,7 @@ exec 9>>"$LOCKFILE" \
   || die "cannot open the bench lock at $LOCKFILE
           The same ownership clash as 'could not copy natives into ...' below:
           something ran as a different user.
-          Fix with: wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc $BENCH"
+          Fix with:  sudo chown -R frc:frc $BENCH"
 if ! flock -n 9; then
   # Fail fast; do not queue behind the other session.
   #
@@ -391,9 +408,9 @@ $HOLDER
 
           If there is no such window - the terminal was closed and the process
           was orphaned - stop it by pid, from PowerShell:
-            wsl -d Ubuntu-24.04 -- kill <pid>
+            vm\\start-vm.ps1 -Stop        (ends the whole guest, cleanly)
           or, bluntly:
-            wsl -d Ubuntu-24.04 -- pkill -f \"[r]obot.jar\"
+          or, over the daemon:  POST http://127.0.0.1:5808/stop
           The brackets are not a typo: a bare pattern can match its own wrapper.
 
           There is no file to delete. The kernel drops this lock the instant the
@@ -412,7 +429,7 @@ mkdir -p "$LIB" || die "cannot create $LIB"
 cp -f "$JNI"/*.so* "$LIB/" \
   || die "could not copy natives into $LIB.
           Usually a permissions clash: something ran as a different user.
-          Fix with: wsl -d Ubuntu-24.04 -u root -- chown -R \$(id -un):\$(id -gn) $LIB"
+          Fix with:  sudo chown -R \$(id -un):\$(id -gn) $LIB"
 
 # Overlay the hardware build under both the _Sim and plain SONAMEs. Both names
 # are load-bearing: the hardware libCTRE_Phoenix6.so has a DT_NEEDED on the PLAIN
@@ -437,27 +454,26 @@ for pair in $OVERLAY; do
 done
 ok "hardware natives staged ($(cat "$HWSRC/VERSION" 2>/dev/null))"
 
-EXT="$LIB/libhalsim_gui.so:$LIB/libhalsim_ds_socket.so"
-[ "$NOGUI" = "1" ] && EXT="$LIB/libhalsim_ds_socket.so"
-# The tuner server loads NO halsim extension. There is no robot framework here to
-# feed, no OpMode to pick and no Enable to press: the enable it uses is fed
-# directly, in-process, and an extension that exists to move DriverStation state
-# into a HAL nothing reads would be a moving part with no job.
-[ "$TUNER" = "1" ] && EXT=""
-# Nor does the web driver station, and for a sharper reason than the tuner's. The
-# GUI extension is the thing that cannot start here - a headless VM has no display
-# to open one on, and libhalsim_gui failing to initialise takes the JVM with it -
-# and halsim_ds_socket is the stub that binds no port (SETUP.md section 5). BenchDS
-# writes the control word this file's own header describes, in-process, so both
-# extensions would be moving parts with no job even where they could load.
-[ "$WEBDS" = "1" ] && EXT=""
-for e in $(echo "$EXT" | tr ':' ' '); do
-  [ -r "$e" ] || die "halsim extension missing: $e"
-done
+# NO MODE LOADS A HALSIM EXTENSION, and HALSIM_EXTENSIONS is never exported at
+# all - not even empty, because an empty value is still a value and the HAL is
+# entitled to read it as "load this list".
+#
+# There are only two extensions, and neither has a job here. libhalsim_gui is the
+# one that draws the Simulation GUI and pumps a joystick into the HAL, and it
+# cannot initialise without a display - in a headless guest it fails and takes the
+# JVM with it. libhalsim_ds_socket is a stub in this alpha: it registers itself,
+# prints two lines, creates no thread and binds no port (measured; see SETUP.md).
+#
+# So the two things an extension would have supplied are supplied differently.
+# Enable and the OpMode come from BenchDS.java writing the HAL control word
+# directly, in-process, which is the same word the GUI's button writes. The
+# joysticks come from the browser. And the smoke test wants neither: with nothing
+# writing that word, nothing can enable the robot, which is exactly what makes it
+# safe to run unattended.
 
 [ -d "$RUNDIR" ] || die "working directory does not exist: $RUNDIR"
 
-if [ "$TUNER" = "1" ]; then
+if [ "$MODE" = "tuner" ]; then
   info "classpath: $JAR ($(stat -c %s "$JAR" 2>/dev/null) bytes, $(date -r "$JAR" '+%Y-%m-%d %H:%M' 2>/dev/null))"
   info "           libraries only - no code from this jar is run"
 else
@@ -465,16 +481,17 @@ else
 fi
 info "cwd: $RUNDIR"
 echo ""
-if [ "$TUNER" = "1" ]; then
+if [ "$MODE" = "tuner" ]; then
   echo "   Tuner X: connect to 127.0.0.1, then Control -> ENABLED to drive a device"
   echo "   Ctrl-C here disarms the bus"
-elif [ "$WEBDS" = "1" ]; then
+elif [ "$MODE" = "webds" ]; then
   echo "   Driver station: http://127.0.0.1:$WEBDS_PORT/  (Enable, OpMode, gamepads)"
   echo "   Tuner X: connect to 127.0.0.1 while this is running"
   echo "   Ctrl-C here stops the robot program and disables"
 else
+  echo "   No driver station in this mode, so nothing can enable the robot:"
+  echo "   it opens the real bus, reports, and moves nothing."
   echo "   Tuner X: connect to 127.0.0.1 while this is running"
-  echo "   Ctrl-C here stops the robot program"
 fi
 echo ""
 
@@ -533,11 +550,19 @@ if [ -n "${BENCH_RUN_SECONDS:-}" ]; then
           Refusing to launch a run that nothing can time."
   RUNNER="timeout -k 5 $BENCH_RUN_SECONDS"
   # /proc/uptime, not `date +%s`. CLOCK_REALTIME is not a safe way to measure a
-  # duration in this VM: WSL2 resyncs it against the host and it steps BACKWARDS
-  # by whole seconds while a run is in progress. Measured here against `timeout`
-  # as the reference, which sleeps on the monotonic clock: a 10 s window advanced
-  # realtime by 10 s, but a 20 s window advanced it by 17, and a 40 s robot run
-  # by 35. Both stamps are subtracted to answer "did the robot stay up?", so a
+  # duration inside a virtual machine, and this was measured rather than assumed:
+  # on the WSL bench, where the hypervisor resyncs the guest clock against the
+  # host, realtime stepped BACKWARDS by whole seconds mid-run. Timed against
+  # `timeout` as the reference, which sleeps on the monotonic clock: a 10 s window
+  # advanced realtime by 10 s, but a 20 s window advanced it by 17, and a 40 s
+  # robot run by 35.
+  #
+  # The rule survives the move to QEMU whether or not this particular guest's
+  # clock misbehaves, because it was never really about WSL: a duration must be
+  # measured on a monotonic clock, and CLOCK_REALTIME is not one. Under emulation
+  # there is more reason to care, not less - the guest's sense of time is a thing
+  # the host is simulating. Both stamps are subtracted to answer "did the robot
+  # stay up?", so a
   # clock that loses seconds underneath the measurement reports a healthy rig as
   # one that died early - the exact failure this gate was rewritten to stop.
   # /proc/uptime is CLOCK_MONOTONIC, the same clock `timeout` is counting on, so
@@ -547,7 +572,7 @@ if [ -n "${BENCH_RUN_SECONDS:-}" ]; then
   info "[bench] robot launch at $(cut -d' ' -f1 /proc/uptime), window ${BENCH_RUN_SECONDS}s"
 fi
 
-if [ "$TUNER" = "1" ]; then
+if [ "$MODE" = "tuner" ]; then
   # Source-file mode: the JDK compiles TunerServer.java in memory against the jar
   # on the classpath and runs it. No build step, no artefact, and no chance of the
   # thing that runs being a stale copy of the thing in this repo.
@@ -577,7 +602,7 @@ if [ "$TUNER" = "1" ]; then
   die "exec of the Tuner X server returned - refusing to fall through to the robot"
 fi
 
-if [ "$WEBDS" = "1" ]; then
+if [ "$MODE" = "webds" ]; then
   # --- everything this process says, to the terminal AND to a file ------------
   # The web page's log pane is a tail of $WEBDS_LOG, and it has to be a FILE
   # rather than a wrapper around java.lang.System.out, because the one line that
@@ -622,27 +647,26 @@ if [ "$WEBDS" = "1" ]; then
   # same Main-Class out of the manifest and calls it itself, once the HAL is up and
   # the OpMode callback is registered.
   #
-  # -Djava.net.preferIPv4Stack=true is NOT decoration, and it is the difference
-  # between a driver station Windows can open and one it cannot. Java binds
-  # dual-stack sockets by default, so a listener on 127.0.0.1 appears as
-  # `[::ffff:127.0.0.1]:5809` - and WSL2's localhost relay does not forward to
-  # those. Measured on this machine, four listeners on four ports at once:
+  # There is deliberately NO -Djava.net.preferIPv4Stack=true here, and that is
+  # worth a note so nobody adds it back on a hunch.
   #
-  #     bind          default JVM              with preferIPv4Stack
-  #     loopback      [::ffff:127.0.0.1]  FAIL   127.0.0.1   HTTP 200
-  #     wildcard      *:5809              FAIL   0.0.0.0     HTTP 200
+  # It used to be here and it was load-bearing on the WSL bench: Java binds
+  # dual-stack sockets, so a listener appears as `[::ffff:127.0.0.1]:5809` or
+  # `*:5809`, and WSL2's localhost relay does not forward to either. Measured
+  # then, four listeners on four ports at once - both dual-stack binds refused
+  # the connection, both IPv4 binds answered HTTP 200.
   #
-  # This is the same shape of problem as the UDP one in SETUP.md section 5: the
-  # relay is narrower than it looks, and the failure is a silent refused
-  # connection rather than anything that names a cause. The flag reaches only Java
-  # sockets - NetworkTables and Phoenix's diagnostics server are native and were
-  # binding IPv4 already - so nothing else in the process notices.
+  # QEMU's slirp is not that relay and does not share the limitation. Measured
+  # here the same way: a dual-stack `*:5809` in the guest, reached from Windows
+  # through the port forward, answers HTTP 200. So the flag would now be a change
+  # to the student's own JVM networking kept for a reason that no longer exists,
+  # which is exactly the kind of thing that outlives its cause and confuses
+  # somebody later.
   CTR_TARGET=Hardware \
   LD_LIBRARY_PATH="$LIB" \
   BENCH_WEBDS_LOG="$WEBDS_LOG" \
   BENCH_WEBDS_BIND="$WEBDS_BIND" \
   exec $RUNNER $STDBUF "$JH/bin/java" \
-    -Djava.net.preferIPv4Stack=true \
     -Djava.library.path="$LIB" \
     --add-opens java.base/jdk.internal.vm=ALL-UNNAMED \
     --add-opens java.base/java.lang=ALL-UNNAMED \
@@ -652,8 +676,21 @@ if [ "$WEBDS" = "1" ]; then
   die "exec of the web driver station returned - refusing to fall through"
 fi
 
+# MODE=smoke. The student's jar, run the ordinary way with -jar, and with no
+# driver station of any kind in the process.
+#
+# That is the whole safety argument for running this unattended: the enable is a
+# HAL control word, only BenchDS.java and libhalsim_gui ever write it, and neither
+# is here. So the robot comes up disabled and stays there for the whole bounded
+# run - it opens the real bus, serves Tuner X and NetworkTables, reports
+# telemetry, and cannot move a motor however hard its code tries. Phoenix gates
+# actuator output on that word.
+#
+# HALSIM_EXTENSIONS is deliberately not exported at all rather than exported
+# empty: an empty value is still a value, and the HAL is entitled to read it as
+# "load this list", which is not what "there are no extensions" should have to
+# mean.
 CTR_TARGET=Hardware \
-HALSIM_EXTENSIONS="$EXT" \
 LD_LIBRARY_PATH="$LIB" \
 exec $RUNNER "$JH/bin/java" \
   -Djava.library.path="$LIB" \

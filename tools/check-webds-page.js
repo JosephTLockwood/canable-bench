@@ -17,14 +17,14 @@
 //
 // HOW TO RUN IT
 //
-//     node tools\check-webds-page.js                 (against wsl\BenchDS.java)
+//     node tools\check-webds-page.js                 (against guest\BenchDS.java)
 //     node tools\check-webds-page.js http://127.0.0.1:5809/
 //
 // The second form fetches the page from a running bench, which also proves the
 // text block in BenchDS.java survives being served.
 //
-// Node is NOT a dependency of this bench. Nothing in setup.ps1, run-bench.ps1 or
-// any script installs it or asks for it, and no build step runs this file. It is
+// Node is NOT a dependency of this bench. Nothing in run-bench.ps1 or any other
+// script installs it or asks for it, and no build step runs this file. It is
 // a check you can run if you have node, and the bench does not notice if you
 // never do.
 
@@ -196,8 +196,8 @@ async function main() {
   const arg = process.argv[2];
   const src = arg && /^https?:/.test(arg)
     ? await scriptFromUrl(arg)
-    : scriptFromFile(arg || path.join(__dirname, '..', 'wsl', 'BenchDS.java'));
-  console.log('checking ' + (arg || 'wsl/BenchDS.java') + ' (' + src.split('\n').length + ' lines of script)');
+    : scriptFromFile(arg || path.join(__dirname, '..', 'guest', 'BenchDS.java'));
+  console.log('checking ' + (arg || 'guest/BenchDS.java') + ' (' + src.split('\n').length + ' lines of script)');
   run(src);
   console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

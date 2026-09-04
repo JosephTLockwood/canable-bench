@@ -6,8 +6,14 @@
 // .ps1 files outright, and "cd into your robot project first" is a step that a
 // student double-clicking a download will not have done. This wraps all of that
 // into one artifact - it carries the bench as an embedded ZIP, unpacks it,
-// finds (or asks for) the robot project, and runs setup.ps1 with an execution
-// policy that cannot refuse it.
+// finds (or asks for) the robot project, and fetches the two large pieces the
+// bench needs - a Linux guest image and a trimmed QEMU - checking both against a
+// SHA-256 built into this executable.
+//
+// It installs NOTHING. No service, no driver, no registry key, no elevation: two
+// files land in a folder in the user's own profile and a .cmd is written beside
+// them. That is the whole point - on the computers this exists for, a student has
+// no administrator to ask.
 //
 // Built by tools/build-release.ps1 with the .NET Framework compiler that ships
 // in Windows, so producing a release needs nothing installed.
@@ -30,14 +36,6 @@ internal static class Installer
     private const string Version = "__VERSION__";
     private const string Commit  = "__COMMIT__";
 
-    // "wsl" or "vm". Two editions from one source file, and deliberately so: they
-    // differ in about eighty lines - what happens after the bench is unpacked -
-    // and out of a copy of this file the two would drift in the four hundred they
-    // share. The wsl edition hands over to setup.ps1, which needs WSL2 and an
-    // administrator; the vm edition downloads a Linux guest and a trimmed QEMU
-    // and needs neither.
-    private const string Edition = "__EDITION__";
-
     // The two things too large for git, published as release assets and fetched
     // on first install. Both are checked against a SHA-256 stamped into this
     // executable at build time - so what a school PC ends up running is what was
@@ -49,8 +47,6 @@ internal static class Installer
     private const string QemuSha    = "__QEMU_SHA__";
 
     private const string ResourceName = "payload.zip";
-
-    private static bool IsVmEdition { get { return Edition == "vm"; } }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetConsoleProcessList(uint[] processList, uint count);
@@ -121,7 +117,6 @@ internal static class Installer
         string project = null;
         string assetsDir = null;
         bool extractOnly = false;
-        var passthrough = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -157,14 +152,14 @@ internal static class Installer
                 assetsDir = args[++i];
                 continue;
             }
-            // Anything else is a setup.ps1 switch (-SkipUsbBind, -Distro ...).
-            passthrough.Add(a);
+            throw new BenchException("unrecognised option: " + a + "\n" +
+                "          Try --help. Switches for the bench itself go on run-bench.ps1,\n" +
+                "          not on this installer.");
         }
 
         Console.WriteLine();
         Write(ConsoleColor.Cyan, "########################################################");
-        Write(ConsoleColor.Cyan, "#  CANable bench installer " + Version +
-                                 (IsVmEdition ? "  (school computers: no WSL, no admin)" : ""));
+        Write(ConsoleColor.Cyan, "#  CANable bench installer " + Version + "  (no admin needed)");
         Write(ConsoleColor.Cyan, "########################################################");
 
         if (string.IsNullOrEmpty(installDir)) installDir = DefaultInstallDir();
@@ -181,7 +176,7 @@ internal static class Installer
             Head("Robot project");
             if (string.IsNullOrEmpty(project)) project = FindProject();
             if (string.IsNullOrEmpty(project)) throw new BenchException(
-                "no robot project chosen, so there is nothing to pin the natives to.\n" +
+                "no robot project chosen, so there is nothing for the bench to run.\n" +
                 "          Re-run from inside your robot project, or pass:\n" +
                 "            canable-bench-setup.exe --project C:\\path\\to\\YourRobotProject");
 
@@ -203,7 +198,7 @@ internal static class Installer
         // The bench reads its own folder for prebuilt modules and wsl/*.sh, so a
         // half-written unpack is worth catching here rather than three minutes
         // into a WSL step.
-        foreach (string need in new[] { "setup.ps1", "run-bench.ps1", "wsl", "lib" })
+        foreach (string need in new[] { "run-bench.ps1", "guest", "lib", "vm" })
         {
             string p = Path.Combine(installDir, need);
             if (!File.Exists(p) && !Directory.Exists(p))
@@ -213,49 +208,14 @@ internal static class Installer
         if (extractOnly)
         {
             Console.WriteLine();
-            Say("Unpacked only, as asked. Set it up with:");
-            Say("  " + Path.Combine(installDir, "setup.ps1"));
+            Say("Unpacked only, as asked. The guest image and QEMU are not here,");
+            Say("so run-bench.ps1 will not start until you fetch them - see");
+            Say("vm/build-image.sh and vm/trim-qemu.sh, or run this without");
+            Say("--extract-only.");
             return 0;
         }
 
-        if (IsVmEdition) return SetUpVm(installDir, project, assetsDir);
-
-        WriteSessionLauncher(installDir, project);
-
-        // ------------------------------------------------------------- setup --
-        Head("Handing over to setup.ps1");
-        Say("This is the long part. Expect a few administrator prompts.");
-        Console.WriteLine();
-
-        var ps = new List<string>
-        {
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", Path.Combine(installDir, "setup.ps1"),
-            "-Project", project
-        };
-        ps.AddRange(passthrough);
-
-        int rc = RunPowerShell(ps, installDir);
-        if (rc != 0)
-        {
-            Console.WriteLine();
-            Warn("setup did not finish cleanly (exit " + rc + "). The message above says why.");
-            Say("Fix it and re-run this installer, or run setup directly:");
-            Say("  powershell -ExecutionPolicy Bypass -File \"" + Path.Combine(installDir, "setup.ps1") + "\" -Project \"" + project + "\"");
-            return rc;
-        }
-
-        Console.WriteLine();
-        Write(ConsoleColor.Green, "########################################################");
-        Write(ConsoleColor.Green, "#  the bench lives at " + installDir);
-        Write(ConsoleColor.Green, "#");
-        Write(ConsoleColor.Green, "#  Every session, double-click:");
-        Write(ConsoleColor.Green, "#     " + Path.Combine(installDir, "run-bench.cmd"));
-        Write(ConsoleColor.Green, "#  or, from any robot project:");
-        Write(ConsoleColor.Green, "#     " + Path.Combine(installDir, "run-bench.ps1"));
-        Write(ConsoleColor.Green, "########################################################");
-        return 0;
+        return SetUpGuest(installDir, project, assetsDir);
     }
 
     // ------------------------------------------------------------ vm edition --
@@ -269,7 +229,7 @@ internal static class Installer
     /// them is unzipped, and a .cmd is written. That is the entire difference
     /// between this edition and one that needs WSL2.
     /// </summary>
-    private static int SetUpVm(string installDir, string project, string assetsDir)
+    private static int SetUpGuest(string installDir, string project, string assetsDir)
     {
         string vmDir = Path.Combine(installDir, "vm");
         Directory.CreateDirectory(vmDir);
@@ -302,7 +262,7 @@ internal static class Installer
         // would double what a shared or roaming profile has to carry around.
         try { File.Delete(qemuZip); } catch { }
 
-        WriteVmSessionLauncher(installDir, project);
+        WriteSessionLauncher(installDir, project);
 
         Console.WriteLine();
         Write(ConsoleColor.Green, "########################################################");
@@ -316,6 +276,9 @@ internal static class Installer
         Write(ConsoleColor.Green, "#  takes several more. Later runs skip both.");
         Write(ConsoleColor.Green, "#");
         Write(ConsoleColor.Green, "#  Enable, the OpMode list and the gamepads open in your browser.");
+        Write(ConsoleColor.Green, "#");
+        Write(ConsoleColor.Green, "#  To run it from VS Code's palette instead, once:");
+        Write(ConsoleColor.Green, "#     " + Path.Combine(installDir, "install-vscode.ps1"));
         Write(ConsoleColor.Green, "########################################################");
         return 0;
     }
@@ -470,21 +433,19 @@ internal static class Installer
         }
     }
 
-    // As WriteSessionLauncher, but pinned to the VM backend. Not left to run-bench's
-    // own auto-detection: a machine that later gains WSL - a student takes the
-    // laptop home and installs it - would silently start using a bench that was
-    // never set up, and fail in a way that has nothing to do with what changed.
-    private static void WriteVmSessionLauncher(string installDir, string project)
+    // A .cmd next to the bench, with the project baked in, so a session is a
+    // double-click. run-bench.ps1 defaults to the current directory, and the
+    // current directory of a double-clicked script is the bench - not a robot
+    // project - so without this the obvious thing to click does not work.
+    private static void WriteSessionLauncher(string installDir, string project)
     {
         string cmd = Path.Combine(installDir, "run-bench.cmd");
         string body =
             "@echo off\r\n" +
             "rem Written by the installer. Runs the bench inside the QEMU guest in vm\\,\r\n" +
-            "rem against the project below. Edit the path to point at a different one.\r\n" +
-            "rem\r\n" +
-            "rem -Backend vm is pinned deliberately: this machine was set up for the VM,\r\n" +
-            "rem and if WSL ever appears on it that is not a reason to start using it.\r\n" +
-            "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0run-bench.ps1\" -Backend vm -Project \"" + project + "\" %*\r\n" +
+            "rem against the project below. Edit the path to point at a different one,\r\n" +
+            "rem or call run-bench.ps1 -Project <path> yourself.\r\n" +
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0run-bench.ps1\" -Project \"" + project + "\" %*\r\n" +
             "if errorlevel 1 pause\r\n";
         try
         {
@@ -493,7 +454,7 @@ internal static class Installer
         }
         catch (Exception ex)
         {
-            Warn("could not write run-bench.cmd (" + ex.Message + ") - run run-bench.ps1 -Backend vm directly.");
+            Warn("could not write run-bench.cmd (" + ex.Message + ") - run run-bench.ps1 directly.");
         }
     }
 
@@ -505,55 +466,45 @@ internal static class Installer
     private static void Usage()
     {
         Console.WriteLine();
-        Console.WriteLine("  " + (IsVmEdition ? "canable-bench-vm-setup.exe " : "canable-bench-setup.exe ") + Version);
+        Console.WriteLine("  canable-bench-setup.exe " + Version);
         Console.WriteLine();
-        if (IsVmEdition)
-        {
-            Console.WriteLine("  Unpacks the CANable bench and the Linux guest it runs in.");
-            Console.WriteLine();
-            Console.WriteLine("  For a computer you are not an administrator on: no WSL, no Hyper-V,");
-            Console.WriteLine("  nothing installed. The bench runs inside QEMU in software emulation,");
-            Console.WriteLine("  and the CANable stays a COM port on Windows.");
-        }
-        else
-        {
-            Console.WriteLine("  Unpacks the CANable bench and runs its one-time setup.");
-        }
+        Console.WriteLine("  Unpacks the CANable bench and the Linux guest it runs in.");
+        Console.WriteLine();
+        Console.WriteLine("  Nothing is installed and nothing is elevated: the bench runs inside");
+        Console.WriteLine("  QEMU in software emulation, and the CANable stays a COM port on");
+        Console.WriteLine("  Windows' own in-box driver. No WSL, no Hyper-V, no administrator.");
         Console.WriteLine();
         Console.WriteLine("    --project <path>   the WPILib robot project to work on.");
         Console.WriteLine("                       Defaults to the current directory, or asks.");
         Console.WriteLine("    --dir <path>       where to unpack the bench.");
         Console.WriteLine("                       Default: %USERPROFILE%\\canable-bench");
-        Console.WriteLine("    --extract-only     unpack and stop.");
+        Console.WriteLine("    --extract-only     unpack the bench and stop, fetching nothing.");
         Console.WriteLine("    --version          print the version and exit.");
-        if (IsVmEdition)
-        {
-            Console.WriteLine("    --assets <path>    take bench.qcow2 and qemu.zip from this folder");
-            Console.WriteLine("                       instead of downloading them. For a room with no");
-            Console.WriteLine("                       internet: copy them onto a memory stick once.");
-            Console.WriteLine("                       The SHA-256 check applies either way.");
-        }
+        Console.WriteLine("    --assets <path>    take bench.qcow2 and qemu.zip from this folder");
+        Console.WriteLine("                       instead of downloading them. For a room with no");
+        Console.WriteLine("                       internet: copy them onto a memory stick once.");
+        Console.WriteLine("                       The SHA-256 check applies either way.");
         Console.WriteLine();
-        if (!IsVmEdition)
-        {
-            Console.WriteLine("  Any other switch is passed straight to setup.ps1 (-SkipUsbBind,");
-            Console.WriteLine("  -Distro <name>).");
-            Console.WriteLine();
-        }
     }
 
-    // Mirrors lib\Usb.ps1's Test-BenchPathUsable. Both the bench directory and
-    // the project get interpolated into single-quoted `bash -c` strings, one of
-    // them as root, so the same two rules have to hold here - and it is far
-    // better to say so before unpacking a bench somewhere unusable.
+    // One rule now, and it is about the guest disk rather than about quoting.
+    //
+    // There used to be two, both because every path was interpolated into a
+    // single-quoted `bash -c` string - so an apostrophe in the install directory
+    // broke the bench. Nothing crosses into Linux as a path any more, so that one
+    // is gone and a folder called D'Arcy is simply fine.
+    //
+    // What remains: the guest's 8 GB copy-on-write disk lives under the install
+    // directory and QEMU writes to it constantly for the whole session. On a
+    // network share that is slow enough to look broken and, on a disconnect,
+    // corrupts the disk under a running guest. Said before anything is unpacked
+    // rather than discovered an hour in.
     private static string PathUnusable(string path, string what)
     {
-        if (path.IndexOf('\'') >= 0)
-            return "the " + what + " path contains an apostrophe:\n          " + path +
-                   "\n          WSL is handed this path inside single quotes, so it cannot be used." +
-                   "\n          Choose somewhere else with --dir.";
         if (path.StartsWith("\\\\") || path.Length < 3 || path[1] != ':' || path[2] != '\\')
-            return "the " + what + " must be on a local drive, not a network path:\n          " + path;
+            return "the " + what + " must be on a local drive, not a network path:\n          " + path +
+                   "\n          The guest's disk lives there and is written to for the whole\n" +
+                   "          session. Choose a local folder with --dir.";
         return null;
     }
 
@@ -588,9 +539,10 @@ internal static class Installer
                         throw new BenchException("payload entry escapes the install directory: " + e.FullName);
 
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
-                    // Overwrite, but never clear the directory first: prebuilt/
-                    // may hold kernel modules this machine spent 30 minutes
-                    // building, and they are not in the payload.
+                    // Overwrite, but never clear the directory first. vm/ holds
+                    // the guest image, the unpacked QEMU and the guest's disk,
+                    // none of which are in the payload and all of which an
+                    // upgrade over an existing install must leave alone.
                     e.ExtractToFile(target, true);
                     n++;
                 }
@@ -631,51 +583,4 @@ internal static class Installer
         }
     }
 
-    // A .cmd next to the bench, with the project baked in, so a session is a
-    // double-click. run-bench.ps1 defaults to the current directory, and the
-    // current directory of a double-clicked script is the bench - not a robot
-    // project - so without this the obvious thing to click does not work.
-    private static void WriteSessionLauncher(string installDir, string project)
-    {
-        string cmd = Path.Combine(installDir, "run-bench.cmd");
-        string body =
-            "@echo off\r\n" +
-            "rem Written by the installer. Runs the bench against the project it was\r\n" +
-            "rem set up against. Edit the path below to point at a different one, or\r\n" +
-            "rem call run-bench.ps1 -Project <path> yourself.\r\n" +
-            "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0run-bench.ps1\" -Project \"" + project + "\" %*\r\n" +
-            "if errorlevel 1 pause\r\n";
-        try
-        {
-            File.WriteAllText(cmd, body);
-            Ok("session launcher: " + cmd);
-        }
-        catch (Exception ex)
-        {
-            Warn("could not write run-bench.cmd (" + ex.Message + ") - run run-bench.ps1 directly.");
-        }
-    }
-
-    private static int RunPowerShell(List<string> argv, string workingDir)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            WorkingDirectory = workingDir,
-            UseShellExecute = false
-        };
-        psi.Arguments = string.Join(" ", Quote(argv).ToArray());
-
-        using (Process p = Process.Start(psi))
-        {
-            p.WaitForExit();
-            return p.ExitCode;
-        }
-    }
-
-    private static IEnumerable<string> Quote(IEnumerable<string> argv)
-    {
-        foreach (string a in argv)
-            yield return (a.IndexOf(' ') >= 0 || a.Length == 0) ? "\"" + a + "\"" : a;
-    }
 }

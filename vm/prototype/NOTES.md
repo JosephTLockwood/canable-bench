@@ -1,5 +1,12 @@
 # QEMU bench-in-a-box: prototype notes (2026-09-03)
 
+> The prototype's own scripts have been deleted - `vm/start-vm.ps1`,
+> `vm/can-relay.ps1` and `vm/build-image.sh` are the shipping versions of all
+> three, and keeping an early draft of each beside them was only ever going to
+> mislead someone. This file stays because the comments in those scripts cite
+> its measurements by name, and because the numbers below are the reason the
+> bench is shaped the way it is.
+
 Goal: run the CANable bench on a Windows PC with **no WSL, no Hyper-V, no admin**,
 by shipping a Linux guest inside QEMU running in pure software emulation (TCG).
 

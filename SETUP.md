@@ -1,14 +1,19 @@
 # Setting up the CANable bench on a new computer
 
 Run your robot code against **real** CTRE hardware over a ~$30 CANable adapter,
-with the WPILib Simulation GUI, up to four game controllers, and Phoenix
-Tuner X — no CANivore and no roboRIO.
+with Enable, an OpMode picker, a live log and up to four game controllers in your
+browser, and Phoenix Tuner X alongside — no CANivore and no roboRIO.
 
-Two commands. `setup.ps1` once per computer, `run-bench.ps1` every session.
+One command: `run-bench.ps1`, every session. There is no setup step and there is
+**no administrator at any point** — no WSL, no Hyper-V, no driver, no service,
+nothing installed. The Linux side of the bench lives in a small guest running
+under QEMU in pure software emulation, and the CANable stays a COM port on
+Windows' own in-box driver. It is built for a locked-down school computer, and it
+works the same on a machine where you are the administrator.
 
 The bench is a **standalone tool**: it lives in its own folder, outside your
-robot code, and works on any WPILib project. Both commands operate on the
-directory you are standing in, or on whatever you pass to `-Project`.
+robot code, and works on any WPILib project. It operates on the directory you are
+standing in, or on whatever you pass to `-Project`.
 
 ---
 
@@ -18,92 +23,39 @@ directory you are standing in, or on whatever you pass to `-Project`.
 
 | | |
 |---|---|
-| CANable adapter | USB-to-CAN, **slcan** firmware (`16d0:117e`) or candleLight/gs_usb (`1d50:606f`) |
+| CANable adapter | USB-to-CAN with **slcan** firmware (`16d0:117e`), which Windows shows as a COM port |
 | A CTRE device | Talon FX / Talon FXS / CANcoder, with **its own 12 V supply** |
 | 120 Ω termination | On the bus. The CANable usually has a jumper or solder bridge |
 | Game controller | Optional, and up to four. Xbox pads are known to work |
 
-**Windows**
+**A candleLight/gs_usb adapter (`1d50:606f`) cannot work here.** It is a raw USB
+device with no serial interface, so reaching it needs USB passthrough, which needs
+a driver, which needs the administrator this bench exists to do without. Check the
+firmware before you buy: the two adapters look identical.
 
-Four things have to be true before setup can start. Everything else it installs
-for you.
+**Windows**
 
 | | |
 |---|---|
-| **64-bit Windows 10 (21H2+) or 11** | With virtualization enabled in BIOS/UEFI. On a laptop this is usually already on; on a desktop with a fresh BIOS it often is not. |
-| **WSL, updated** | Run `wsl --update` before anything else — on 2.7.9+ the kernel already has the CAN and joystick drivers and setup has nothing to build. `wsl --version` must answer with a version number; if it prints usage you have the old in-box WSL. If WSL is missing entirely, `wsl --install` in an **admin** PowerShell, then **reboot**. |
-| **WPILib installed, and a project that builds** | Setup pins the Linux natives to the versions *your* project declares, so it needs one. `.\gradlew.bat build` should already work — the bench uses your existing Windows toolchain, it does not install a second one. |
-| **Administrator, once** | Two steps genuinely need it: installing usbipd-win, and claiming the CANable for WSL. You will see UAC prompts. Nothing else is elevated. |
+| **64-bit Windows 10 or 11** | No virtualization feature has to be on. The guest runs in software emulation. If somebody has already enabled the Windows Hypervisor Platform the bench uses it and gets several times faster — that is a bonus, never a requirement. |
+| **WPILib installed, and a project that builds** | `.\gradlew.bat build` should already work. The bench uses your existing Windows toolchain; it does not install a second one. |
+| **About 2 GB of free disk** | The guest image is 802 MB compressed, QEMU is 123 MB unpacked, and the guest's copy-on-write disk grows to a few hundred MB as it stages a project. |
+| **Network access, once** | To this project's releases page, for the guest image and QEMU. After that the guest needs the Ubuntu archive, CTRE's maven and Gradle's CDN the first time it stages a project. A school proxy that intercepts TLS is the single most common reason a first run stops partway. For a room with no internet at all, see [`--assets`](#3-install-it-once). |
 
-**Not an administrator on this computer?** Then none of the WSL row is available
-to you, and the rest of this section does not apply. Skip to
-[§8, school computers](#8-school-computers-no-wsl-no-hyper-v-no-administrator):
-the same bench runs inside an emulated Linux guest with nothing installed, no
-elevation and no driver. It is slower, and it needs an **slcan-firmware** CANable
-(`16d0:117e`) rather than a candleLight one.
-
-Also worth knowing before you start:
-
-- **~5 GB of free disk.** A finished install measures 3.4 GB inside WSL: about
-  1 GB of Ubuntu and JDK, 670 MB of Gradle cache, and 500 MB of CTRE and WPILib
-  Linux natives. (Only a kernel build, which you should not need — see below —
-  would add ~12 GB, temporarily.)
-- **Network access** to the Ubuntu archive, CTRE's maven, and Gradle's CDN. A
-  school proxy that intercepts TLS is the single most common reason setup stops
-  partway.
-- **Your WSL kernel version matters**, and it is the one prerequisite you cannot
-  install your way out of. See [below](#does-the-wsl-version-matter).
-
-### Does the WSL version matter?
-
-It used to matter a great deal. On a current WSL it does not matter at all, and
-the fix is one command.
-
-The bench needs four kernel modules — `slcan`, `vcan`, `gs_usb` and `joydev` —
-and a kernel module only loads into the exact kernel it was built against. **On
-a 6.18 WSL kernel all four are already there**, because Microsoft turned them on
-in that config:
-
-```
-CONFIG_CAN_SLCAN=m   CONFIG_CAN_VCAN=m   CONFIG_CAN_GS_USB=m
-CONFIG_INPUT_JOYDEV=m   CONFIG_CAN_RX_OFFLOAD=y
-```
-
-Every 6.6 kernel has them off, which is why this repository carries a
-`prebuilt/` folder at all. So:
-
-```powershell
-wsl --version                          # WSL 2.7.9+ ships a 6.18 kernel
-wsl -d Ubuntu-24.04 -- uname -r        # 6.18.x = nothing to build, ever
-```
-
-| Your kernel | What setup does |
-|---|---|
-| **6.18.x** (WSL ≥ 2.7.9) | Loads the kernel's own drivers. No build, no prebuilt, no kernel version to keep in step. `gs_usb` adapters work properly here and only here. |
-| **6.6.87.2** | Uses `prebuilt/6.6.87.2-.../`. About ten minutes, nearly all of it downloading. |
-| **anything else** | Setup **stops** and tells you to run `wsl --update`, rather than spending 30 minutes and 12 GB building what an update makes unnecessary. `BENCH_BUILD_MODULES=1` overrides that if you genuinely cannot update. |
-
-**So the answer to "what if a new machine has a slightly different version" is:
-run `wsl --update` first and the question stops existing.** Do that before
-`setup.ps1` and every machine takes the same short path, whatever it started on.
-
-One consequence still worth knowing: **`wsl --update` on a machine already set
-up against 6.6 changes the kernel** and the staged modules stop matching. The
-bench says `kernel changed underneath the bench`; re-run `setup.ps1` and it gets
-*shorter*, because the new kernel needs nothing built.
+Nothing above needs elevation, and nothing the bench does at runtime asks for it.
 
 ### A note on running the scripts
 
 If you cloned with `git`, nothing here applies. If you downloaded a ZIP from
 GitHub, every file inside arrives marked as coming from the internet, and
-PowerShell's default execution policy refuses to run unsigned `.ps1` files at
-all — `setup.ps1` will fail with *"running scripts is disabled on this system"*
-before it does anything. Either use the [installer](#3-set-up-the-computer-once),
-which side-steps both, or unblock the folder once:
+PowerShell's default execution policy refuses to run unsigned `.ps1` files at all
+— `run-bench.ps1` fails with *"running scripts is disabled on this system"*
+before it does anything. Either use the [installer](#3-install-it-once), which
+side-steps both, or unblock the folder once:
 
 ```powershell
 Get-ChildItem -Recurse C:\path\to\canable-bench | Unblock-File
-powershell -ExecutionPolicy Bypass -File C:\path\to\canable-bench\setup.ps1
+powershell -ExecutionPolicy Bypass -File C:\path\to\canable-bench\run-bench.ps1
 ```
 
 ---
@@ -144,69 +96,59 @@ power — fix that before blaming anything else.
 
 ---
 
-## 3. Set up the computer (once)
-
-Plug the CANable in first — setup claims it for WSL while it is there.
-
-### The installer
+## 3. Install it (once)
 
 Download **`canable-bench-setup.exe`** from
 [Releases](https://github.com/JosephTLockwood/canable-bench/releases) and run it.
 It unpacks the bench to `%USERPROFILE%\canable-bench`, asks which robot project
-to pin the natives to (or uses the folder you ran it from), and runs setup.
+you are working on (or uses the folder you ran it from), fetches the guest, and
+writes a `run-bench.cmd` you double-click every session after that.
 
 ```powershell
-canable-bench-setup.exe                                   # asks for the project
-canable-bench-setup.exe --project C:\path\to\YourRobot    # or tell it
-canable-bench-setup.exe --dir D:\tools\canable-bench      # unpack elsewhere
+canable-bench-setup.exe                                  # asks for the project
+canable-bench-setup.exe --project C:\path\to\YourRobot   # or tell it
+canable-bench-setup.exe --dir D:\tools\canable-bench     # unpack elsewhere
+canable-bench-setup.exe --assets D:\                     # take the two big files from a stick
+canable-bench-setup.exe --extract-only                   # unpack and stop, fetch nothing
 ```
 
 **Windows will say "Windows protected your PC."** The executable is not
 code-signed — signing needs a certificate this project does not have. Click
-**More info**, then **Run anyway**. If you would rather not trust an unsigned
-binary, the clone below does exactly the same work and you can read every line
-of it first.
+**More info**, then **Run anyway**. If the machine refuses it outright instead,
+that is a policy block rather than SmartScreen, and
+[§6](#when-windows-will-not-let-it-run) is about telling those apart.
 
-When it finishes it leaves a `run-bench.cmd` next to the bench with your project
-baked in, so every session after this one is a double-click.
+**What it downloads, once:** the guest image `bench.qcow2` (about 802 MB) and
+`qemu.zip` (about 42 MB, 123 MB unpacked). Both are checked against a SHA-256
+built into the exe, so a truncated or substituted download stops rather than
+becoming a guest that behaves oddly. For a room with no internet, put the two
+files on a memory stick and pass `--assets D:\` — the checksum applies either
+way.
+
+**Install on a local drive.** The guest's copy-on-write disk lives under the
+install directory and QEMU writes to it constantly for the whole session; on a
+network share that is slow enough to look broken and, on a disconnect, corrupts
+the disk under a running guest. The installer refuses a UNC path for that reason.
+Nothing about it needs to be in your profile, though — `--dir` puts it anywhere
+local.
 
 ### Or from a clone
 
 ```powershell
 git clone https://github.com/JosephTLockwood/canable-bench.git
 cd C:\path\to\YourRobotProject
-C:\path\to\canable-bench\setup.ps1
+C:\path\to\canable-bench\run-bench.ps1
 ```
+
+A clone has no `vm\qemu\` and no `vm\bench.qcow2` — those are release assets, not
+repository contents — so put them there yourself: unzip `qemu.zip` into
+`vm\qemu\` and drop `bench.qcow2` in `vm\`. `run-bench.ps1` says exactly that if
+either is missing.
 
 Clone rather than download a ZIP, or read
 [the note above](#a-note-on-running-the-scripts) first.
 
-Setup needs a robot project because the natives it downloads are pinned to the
-versions that project declares. That does not tie the bench to it — `run-bench`
-re-checks the Phoenix version and the dependency fingerprint every session and
-refreshes whatever moved, so the same bench serves every project on the machine.
-
-Expect a few UAC prompts — those are the steps that genuinely need admin
-(installing usbipd-win, claiming a USB device). It will:
-
-- install WSL2 + Ubuntu 24.04 if missing
-- install usbipd-win, the Linux toolchain, `can-utils` and JDK 25
-- install the kernel modules WSL is missing (see [below](#what-it-is-actually-doing))
-- download CTRE's Linux hardware natives, at the version your vendordep pins
-- extract WPILib's Linux JNI natives (the one thing a Windows build cannot make)
-- create a `frc` user and restart WSL
-
-**Time:** about 10 minutes, and it is 10 minutes of downloading rather than
-anything clever — the Gradle distribution and every WPILib/CTRE `linuxx86-64`
-native, into a Linux-side Gradle cache that starts empty. That cost used to be
-paid on the first launch; setup absorbs it now so sessions start fast.
-
-Nothing in that 10 minutes is a kernel build. On a 6.18 kernel there is nothing
-to build; on 6.6.87.2 the modules are in `prebuilt/`; on any other kernel setup
-stops and points you at `wsl --update` instead of compiling for half an hour.
-See [Does the WSL version matter?](#does-the-wsl-version-matter).
-
-Verify without touching a motor:
+### Verify without touching a motor
 
 ```powershell
 C:\path\to\canable-bench\run-bench.ps1 -SmokeTest
@@ -232,6 +174,13 @@ the real bus but nothing answers on the wire, that is a `FAIL` telling you to go
 look at the 12 V supply — not a pass. An interface with nothing on it still
 reports `CANbus Connected`, so "connected" on its own proves very little.
 
+**The first run on a project is the slow one.** Almost all of it is Gradle
+extracting that project's Linux libraries on an emulated CPU: about twelve
+minutes, against about a minute for every session after it. The launcher reads the
+fingerprint out of the guest before it starts anything expensive and tells you
+which kind of run this is going to be, so nobody is left watching a silent
+terminal wondering. [Below](#the-natives-problem-and-what-it-costs) is why.
+
 ---
 
 ## 4. Run it (every session)
@@ -240,94 +189,78 @@ reports `CANbus Connected`, so "connected" on its own proves very little.
 C:\path\to\canable-bench\run-bench.ps1
 ```
 
-That attaches the adapter, brings up the bus, builds this project **on Windows**
-with your own Gradle, copies the resulting jar into WSL, and launches it with the
-Simulation GUI.
+or double-click the `run-bench.cmd` the installer left next to the bench.
+
+That starts the guest if it is not already up, starts the relay between the
+CANable's COM port and the guest, brings up the bus, builds this project **on
+Windows** with your own Gradle, pushes the resulting jar into the guest, launches
+it, and opens the driver station in your browser.
 
 Nothing but the jar crosses over. There is no copy of your source inside Linux
 and no second Gradle build, so the code that runs is exactly the code you just
 built — and a rebuild costs whatever your normal Windows build costs, which is a
 few seconds once the Gradle daemon is warm.
 
-In the GUI: pick an **OpMode**, press **Enable**, and your code drives the real
+On the page: pick an **OpMode**, press **Enable**, and your code drives the real
 device. Enable is not optional — Phoenix gates motor output on DriverStation
 enable state, so a disabled robot reads telemetry fine and moves nothing.
 
 | Flag | Effect |
 |---|---|
 | `-Project <path>` | Work on that project instead of the current directory |
-| `-NoController` | Do not stream gamepads in. They are streamed by default |
-| `-Pads 4` | Force four virtual pads, for controllers that arrive later |
-| `-NoIdentify` | Do not buzz each pad to say which `Joystick[]` it is |
-| `-SmokeTest` | Verify the rig, no GUI, no motion |
-| `-TunerOnly` | Tuner X only: no robot code, no GUI, and the bus armed. [Section 6](#6-tuner-x) |
+| `-SmokeTest` | Verify the rig. No driver station, no motion |
+| `-TunerOnly` | Tuner X only: no robot code, and the bus armed. [Section 5](#5-tuner-x) |
 | `-ArmMinutes <n>` | How long `-TunerOnly` stays armed. Default 30; `0` removes the limit |
-| `-WebDS` | Your code, with Enable/OpMode/gamepads in a **browser** instead of the GUI. [Below](#the-driver-station-in-a-browser--webds) |
-| `-WebDSPort <n>` | Which port to serve it on. Default 5809 |
-| `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
 | `-BusName can1` | Force an interface name instead of auto-detecting |
+| `-AllowBusMismatch` | Bring the bus up under a name your code does not ask for |
 | `-RefreshNatives` | Re-extract the Linux JNI natives even if nothing changed |
+| `-WebDSPort <n>` | Which port to serve the driver station on. Default 5809 |
+| `-BenchdPort <n>` | Which port the guest daemon answers on. Default 5808 |
+| `-Accel auto\|tcg\|whpx` | Emulate (`tcg`), or use the Windows Hypervisor Platform if it happens to be enabled. Default `auto` |
 
-**`-NoGui` is not "the same run without a window".** Enable and OpMode selection
-live in the Simulation GUI and nowhere else — the HAL control word is written by
-`halsim_gui` and by no other code, and the DriverStation socket extension in this
-alpha binds no port at all
-([why](#why-there-is-no-driver-station-shortcut-checked-not-assumed)) — so there
-is no route from anywhere to enable a robot started this way. It comes up
-disabled and **stays disabled for the whole run**: it opens the CAN bus, serves
-Tuner X on 1250 and NetworkTables on 5810 and streams telemetry, but Phoenix
-gates motor output on the DriverStation enable state, so it reads and reports and
-drives nothing. That is what it is for — running *your code* with no window, and
-machines where the GUI will not open. **For Tuner X work, reach for `-TunerOnly`
-instead** ([section 6](#tuner-x-with-no-robot-code)): it
-runs no robot code at all and holds the enable itself, so the Control tab can
-actually drive something. `-NoGui` predates it and is the weaker answer to that
-particular question. A gamepad alongside it has nothing to
-drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
-its state into the HAL, and `-NoGui` does not load it, so the pads are never
-read at all.
+### The driver station in a browser
 
-### The driver station in a browser: `-WebDS`
+**Enable, the OpMode dropdown, the live log and the gamepads are served to your
+browser** on `http://127.0.0.1:5809/`. The bench opens the page for you about ten
+seconds in.
 
-```powershell
-C:\path\to\canable-bench\run-bench.ps1 -WebDS
-```
-
-Your code runs exactly as it does on a normal launch. What changes is where the
-driver station is: **Enable, the OpMode dropdown, the live log and the gamepads
-are served to your browser** on `http://127.0.0.1:5809/`, and no Simulation GUI
-opens. The bench opens the page for you about ten seconds in.
+There is no Simulation GUI, and there cannot be: the guest is headless, so there
+is no display for it to open on, and `libhalsim_gui` takes the JVM down with it
+when it cannot initialise. So the driver station moved into a page.
 
 This is not a viewer. The page's Enable writes the **same HAL control word** the
 GUI's Enable button writes — one 64-bit word carrying the OpMode hash, the robot
 mode, and the enabled / e-stop / DS-attached bits — so a motor is exactly as live
-as it ever was. `wsl/BenchDS.java` is the whole of it: it brings the HAL up,
+as it ever was. `guest/BenchDS.java` is the whole of it: it brings the HAL up,
 registers the OpMode-options callback, starts a small `com.sun.net.httpserver`
 server, and then calls your jar's own `Main-Class` by reflection, so the robot
 runs *inside* the driver station's process rather than beside it.
 
-**It exists for the machine where the GUI cannot open.** That is every machine in
-the school-computer edition, where the bench runs inside an emulated Linux with no
-display at all. It works just as well here, and it is the third answer to the
-question `-NoGui` and `-TunerOnly` answer differently:
+The robot runs with its working directory set to a copy of **your project's**
+`src/main/deploy` inside the guest, so deploy-directory reads behave as they do in
+a normal desktop simulation.
 
-| | runs your code | has an Enable | needs a window |
-|---|---|---|---|
-| normal | yes | yes, in the GUI | yes |
-| `-NoGui` | yes | **no** | no |
-| `-TunerOnly` | no | yes, held by the bench | no |
-| `-WebDS` | yes | yes, in the browser | no |
+**You never have to know the bus name.** Phoenix's Linux path opens *any*
+SocketCAN interface by name, so the harness reads whatever your code already asks
+for — `new CANBus("canivore")` — and names the interface to match. Your source
+never leaves Windows and is never rewritten, so the code that runs is exactly the
+code you built. If it cannot find a usable bus string it says so rather than
+silently talking to nothing.
+
+If your project declares **more than one** CAN bus, the harness stops and asks
+you to pick with `-BusName`. One adapter serves one bus, and guessing would leave
+every device on the other bus dead while still looking like a clean start.
 
 #### What holds the enable up
 
 A heartbeat from the page, and nothing else. The browser POSTs fifty times a
 second while enabled; **400 ms of silence disables the robot and centres every
 joystick**, and it does not matter why the beats stopped — tab closed, laptop
-asleep, browser crashed, Wi-Fi gone, student walked off. The page also disables
-deliberately when it stops being visible, which is the same rule the real FRC
-Driver Station applies to its own window losing focus: a driver station you cannot
-see is one you are not driving.
+asleep, browser crashed, student walked off. The page also disables deliberately
+when it stops being visible, which is the same rule the real FRC Driver Station
+applies to its own window losing focus: a driver station you cannot see is one you
+are not driving.
 
 Three separate things stop a motor here, and only the first is code:
 
@@ -349,17 +282,27 @@ Enable button is a POST with no credential. Do not forward it.
 
 #### The gamepads, and the trap in them
 
-Pads come from the browser's own Gamepad API. Nothing is handed to WSL, no virtual
-devices are created, and `padd.py`, uinput, joydev and `pad-bridge.ps1` are all out
-of the picture in this mode — the whole chain is one POST. Press a button on a
-controller to wake it; browsers hide a gamepad until it is used.
+Plug up to four Xbox pads into Windows. That is the whole procedure. Pads come
+from the browser's own Gamepad API — nothing is handed to Linux, no virtual
+devices are created, and the whole chain is one POST. Press a button on a
+controller to wake it; browsers hide a gamepad until it is used. If none is
+plugged in, the page says so and Enable still works.
+
+**Xbox pads only,** as far as the browser's "standard mapping" goes. A DualSense
+or 8BitDo running in DirectInput mode is either invisible or mapped differently;
+most have a switch or key combination that puts them into XInput mode.
 
 **Which `Joystick[]` a pad drives** defaults to the browser's own slot, which is
 stable for the life of a connection and is not reused while a pad still holds it —
-so unplugging the pad on `Joystick[0]` leaves `Joystick[1]` where it was. That is
-the property [`INDEX N IS XINPUT SLOT N`](#which-pad-is-which) was protecting. It
-is *not* the XInput slot, though: no browser exposes that. Where the two disagree,
+so unplugging the pad on `Joystick[0]` leaves `Joystick[1]` where it was. It is
+*not* the XInput slot, though: no browser exposes that. Where the two disagree,
 the dropdown beside each pad is how you say which you meant.
+
+**A pad that goes away is held at neutral, not frozen.** Unplug one mid-session
+and its joystick reads centred with every button released, while the other pads
+carry on untouched. That matters more than it sounds: `leftTrigger` is bound to
+`arm.runFast()` at 6 V in the workshop project, and a link that simply stopped
+would leave the last value latched.
 
 Now the trap, which cost nothing here only because it was found before a bench
 session. **This WPILib alpha ships two Xbox-shaped controller classes that read the
@@ -379,41 +322,60 @@ Pick the wrong one and **nothing errors: the right stick drives the triggers.**
 The page defaults to the `NiDsXboxController` order, and that is not a preference.
 It is what the Simulation GUI writes when **Map gamepad** is ticked, which is what
 this bench has always delivered and what the workshop code reads
-(`CommandNiDsXboxController`). A `-WebDS` run whose sticks meant something
-different from a GUI run would be the worst kind of difference between the two
-modes — silent, and only visible on the hardware. The dropdown at the bottom of the
-gamepad panel switches to the `Gamepad` layout, takes effect on the next 20 ms
-tick, is remembered in the browser, and is written into the log so a session where
-the pad did the wrong thing can be diagnosed afterwards.
+(`CommandNiDsXboxController`). The dropdown at the bottom of the gamepad panel
+switches to the `Gamepad` layout, takes effect on the next 20 ms tick, is
+remembered in the browser, and is written into the log so a session where the pad
+did the wrong thing can be diagnosed afterwards.
 
 Both mappings are asserted rather than believed. `tools/check-webds-page.js` runs
 the page's own script against a stub DOM and a synthetic pad and checks every axis
 and button lands where it should; run it after touching the table.
 
+The alternative that needs no pad at all is `DriverStationSim.setJoystickAxis` /
+`setJoystickButton`, injecting values from your own code.
+
 #### What was measured
 
-On the WSL bench, against a Talon FX over the CANable at 1 Mbit:
+On this machine (Ryzen 7 5800H), guest at 4 vCPU and 3 GB, against a Talon FX
+over the CANable at 1 Mbit:
 
-| | |
-|---|---|
-| DS control tick | **20.15 ms mean, 20.18 ms worst** (asking for 20) |
-| CAN frames in the session | 50,618 rx / 15,828 tx, **0 errors, 0 drops, 0 missed** |
-| Enable → robot mode | `TELEOPERATED`, from the browser |
-| Heartbeat stops → disabled | at 400 ms, joysticks centred, and it stays off |
-| Ctrl-C | `bus DISARMED`, Phoenix shut down cleanly |
+| | pure emulation (TCG) | with WHPX, where it is enabled |
+|---|---|---|
+| Boot, to the guest answering | **52 s** | 10 s |
+| A whole session, warm — push, stage, verify | **57 s** | 21 s |
+| A whole session, **cold**, first run on a project | **713 s** | 55 s |
+| `run` to the driver station serving, warm | **38 s** | 7 s |
+| Driver-station control tick (asking for 20 ms) | **21.8 ms mean, 27.5 ms worst** | 20.8 / 22.5 ms |
+| QEMU on the Windows side, robot running | ~105% of one core, 1.8 GB | lower |
+| CAN frames in one session | 28,660 rx / 5,024 tx, **0 errors, 0 drops, 0 missed** | same |
 
-And on the wire, which is the only evidence that counts. Capturing `candump` for
-five seconds either side of pressing Enable, with the left trigger held at 80%:
+The cold figure is the one to plan a lesson around, and almost all of it is the
+native extraction described [below](#the-natives-problem-and-what-it-costs) —
+**713 seconds against 57** for the same session once the guest has done it. A
+second client polling the driver station (a browser *and* a script, say) moves the
+control tick to about 24 ms mean and 29 ms worst; the robot's own loop is 20 ms,
+so there is room but not a lot of it.
+
+These are with the CPU model the bench actually asks for. `-cpu max` boots in
+38 s and does the cold session in 543, and it is **not** what ships — see the note
+on SIGILL below. Fourteen seconds of boot is a cheap price for a bench that does
+the same thing twice.
+
+And on the wire, which is the only evidence that counts. `candump` for five
+seconds either side of pressing Enable in the browser, with the left trigger held
+at 80%:
 
 | CAN ID | disabled | enabled |
 |---|---|---|
 | `000401BF` — CTRE's enable broadcast | `34 00 80 …` | **`35 00 80 …`** |
-| `02041D9F` — device `0x1F` = **Talon FX 31** | absent | **428 frames**, `00 02 77 01 …` |
+| `02041D9F` — device `0x1F` = **Talon FX 31** | absent | **403 frames**, `00 02 77 01 …` |
 
 The first row is the Driver Station enable bit flipping because a button in a
 browser was clicked. The second is the whole chain in one line: the browser's
 Gamepad API → an HTTP POST → HAL joystick axis 2 → `leftTrigger()` →
-`arm.runFast()` → a frame on the wire addressed to the arm's Talon.
+`arm.runFast()` → a frame on the wire addressed to the arm's Talon. A browser on
+Windows pressed a button, and a motor on an emulated Linux machine's CAN bus
+turned.
 
 #### Two ways an emulated CPU lies, and what to do about them
 
@@ -453,22 +415,6 @@ Twice in a row is a real signal and it stops and says so.
 
 #### Two findings worth keeping
 
-**Java's dual-stack sockets are invisible to WSL2's localhost relay.** Java binds
-IPv6 dual-stack by default, so a listener on `127.0.0.1` appears as
-`[::ffff:127.0.0.1]:5809` — and Windows cannot reach it. Measured with four
-listeners on four ports at once:
-
-| bind | default JVM | with `-Djava.net.preferIPv4Stack=true` |
-|---|---|---|
-| loopback | `[::ffff:127.0.0.1]` — **refused** | `127.0.0.1` — HTTP 200 |
-| wildcard | `*:5809` — **refused** | `0.0.0.0` — HTTP 200 |
-
-This is the same shape of problem as [the UDP one below](#why-there-is-no-driver-station-shortcut-checked-not-assumed):
-the relay is narrower than it looks, and the failure is a silently refused
-connection that names no cause. `run-robot.sh` passes the flag. It reaches only
-Java sockets — NetworkTables and Phoenix's diagnostics server are native and were
-binding IPv4 already.
-
 **The log pane is a tail of a file, not a wrapper around `System.out`.** The one
 line that proves a session is real — `CANbus Connected: canivore` — is printed by
 Phoenix's native library straight to file descriptor 1 and never passes through
@@ -479,48 +425,69 @@ still alive), and `stdbuf -oL -eL` with it, because redirecting stdout into a pi
 flips libc from line-buffered to 4 KB-block-buffered for everything the native
 libraries print.
 
+**Java's dual-stack sockets are fine through QEMU's slirp, and were not fine
+through WSL2's relay.** Java binds IPv6 dual-stack by default, so a listener on
+`127.0.0.1` appears as `[::ffff:127.0.0.1]:5809`. WSL2's localhost forwarding
+relay cannot reach that at all, and the failure is a refused connection that names
+no cause — which is why an earlier version of this bench passed
+`-Djava.net.preferIPv4Stack=true`. QEMU's `hostfwd` does forward to a dual-stack
+listener; measured directly, `*:5809` in the guest answers HTTP 200 on the
+Windows side. The flag is therefore **not** passed any more. Do not re-add it on
+a hunch: there is a comment in `run-robot.sh` saying the same thing, because the
+symptom it used to fix looks exactly like a broken port forward.
+
+### Managing the guest
+
+The guest is left **running between sessions** on purpose. Booting costs about a
+minute under emulation and everything expensive a session builds lives on its
+disk, so starting the bench twice in a lesson should cost one boot.
+
+```powershell
+vm\start-vm.ps1 -Status     # what is running, and on which ports
+vm\start-vm.ps1 -Stop       # shut the guest down, and stop the CAN relay with it
+vm\start-vm.ps1 -Reset      # throw its disk away and start again
+```
+
+`-Reset` is cheap because the published image is never written to: the guest
+writes to a copy-on-write overlay (`vm\disk.qcow2`) layered over it, so resetting
+deletes one file instead of costing another 800 MB download — and the image's
+SHA-256 stays checkable for the life of the install.
+
+**The CAN relay's lifetime matches the guest's, and that is deliberate.** QEMU's
+socket chardev keeps one connection and never releases a dead one, so a relay
+restarted under a live guest can never be accepted again — the bus would go
+silent on perfectly healthy hardware, with a `CloseWait` connection on port 9900
+as the only evidence. So `run-bench.ps1` adopts a relay that is already running
+rather than restarting it, and only `-Stop` kills one. If the launcher ever says
+the CAN path is stuck, that is what it found, and `vm\start-vm.ps1 -Stop` followed
+by a fresh run is the fix.
+
 ### From inside VS Code, without a terminal
 
-`setup.ps1` adds three commands to WPILib's VS Code, next to the ones you already
-use. Press **Ctrl+Shift+P** and type "CAN":
+`install-vscode.ps1` adds three commands to WPILib's VS Code, next to the ones
+you already use. Press **Ctrl+Shift+P** and type "CAN":
 
 | Command | What it does |
 |---|---|
 | `WPILib: CAN Simulate Robot Code` | Runs against the real hardware, gamepads included |
 | `WPILib: CAN Bench: Tuner X only (no robot code, bus armed)` | Tuner X with nothing of yours running — and the bus armed |
-| `WPILib: CAN Bench: Verify the rig (no GUI, no motion)` | The smoke test |
+| `WPILib: CAN Bench: Verify the rig (no driver station, no motion)` | The smoke test |
 
 Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
-nobody has to type a path, a bus name, `wsl`, or `usbipd`. **Ctrl-C in that
-terminal is the clean way to stop the robot** — see the note below on why that
-matters more than closing the window.
+nobody has to type a path or a bus name. **Ctrl-C in that terminal is the clean
+way to stop the robot** — see [the note below](#how-to-stop-the-robot-and-what-happens-if-it-stops-badly)
+on why that matters more than closing the tab.
 
-WPILib ships VS Code in *portable* mode, which means its extensions live inside
-the WPILib install rather than your user profile. A new WPILib version is a new,
-empty extensions folder, so re-run this after upgrading:
+Nothing installs this for you. Run it once:
 
 ```powershell
 C:\path\to\canable-bench\install-vscode.ps1
 ```
 
-Close VS Code first — it owns its extension list and will overwrite changes made
-underneath it.
-
-The robot runs with its working directory set to **your repo**, so `simgui.json`,
-`networktables.json` and `src/main/deploy` behave exactly as they do in a normal
-desktop simulation. The GUI layout you set up on the bench is the one you get
-back next time.
-
-**You never have to know the bus name.** Phoenix's Linux path opens *any*
-SocketCAN interface by name, so the harness reads whatever your code already
-asks for — `new CANBus("canivore")` — and names the interface to match. Your
-source never leaves Windows and is never rewritten, so the code that runs is
-exactly the code you built. If it can't find a usable bus string it says so
-rather than silently talking to nothing.
-
-If your project declares **more than one** CAN bus, the harness stops and asks
-you to pick with `-BusName`. One adapter serves one bus, and guessing would
-leave every device on the other bus dead while still looking like a clean start.
+WPILib ships VS Code in *portable* mode, which means its extensions live inside
+the WPILib install rather than your user profile. A new WPILib version is a new,
+empty extensions folder, so **re-run this after upgrading WPILib**. Close VS Code
+first — it owns its extension list and will overwrite changes made underneath it.
 
 ### The one file here that moves a motor: `reference/BenchAuto.java`
 
@@ -573,12 +540,8 @@ Two things about that trigger are worth knowing, because neither is guessable:
   The price is that while this entry is selected, Enable *always* means 3 V.
   **Select a different OpMode when you are done.**
 
-**Why that is sharper than it reads.** Enable is a cheap input. The cheapest
-other way to move this arm is a controller handed over to WSL and a trigger
-deliberately pulled — the `setJoystickAxis` route in [§5](#5-the-controllers)
-needs no pad, but it needs you to write the code first — whereas this costs one
-click on the button whose entire job is to be clicked. The list entry leads with
-`MOVES ARM` for that reason: the entry next to it is a `My Auto` whose
+**Why that is sharper than it reads.** Enable is a cheap input. The list entry
+leads with `MOVES ARM` for that reason: the entry next to it is a `My Auto` whose
 `periodic()` is empty, and in a dropdown the two would otherwise look identical.
 
 Four things to settle before you enable it:
@@ -599,105 +562,12 @@ Four things to settle before you enable it:
 If all you want is confidence that the rig itself is healthy, you do not need
 this file at all. `-SmokeTest` answers that question without moving anything.
 
----
-
-## 5. The controllers
-
-Plug up to four Xbox pads into Windows. That is the whole procedure — gamepads
-are streamed in by default, and if none is plugged in the bench says so and
-carries on.
-
-```powershell
-C:\path\to\canable-bench\run-bench.ps1               # pads included
-C:\path\to\canable-bench\run-bench.ps1 -NoController # without
-C:\path\to\canable-bench\run-bench.ps1 -Pads 4       # room for four, plugged in or not
-```
-
-It was not always the default. While a pad had to be handed to WSL over usbipd
-it cost two admin prompts, an unplug/replug and the pad being unusable in Windows
-for the whole session, so it had to be asked for. Now that only its *state*
-crosses, the flag was just a step between you and a working controller.
-
-**The pads never leave Windows.** They are not handed to Linux, so there is no
-admin prompt, no unplug/replug, and Steam and the Xbox app keep working while the
-bench runs. Windows reads them with XInput and streams their state over TCP to a
-small daemon in WSL, which replays it into `uinput` devices. Linux — and
-therefore the Simulation GUI — sees ordinary wired Xbox 360 controllers.
-
-That last part is deliberate rather than cosmetic. Each virtual pad declares
-itself as `045e:028e` with the full `xpad` control set, which is the exact
-identity and layout SDL's controller database has a mapping for. The GUI applies
-that mapping, so the axes and buttons land where WPILib expects them for the same
-reason they do with a real pad: it cannot tell the difference.
-
-### Which pad is which
-
-**XInput slot N drives `Joystick[N]`, for the whole session.** Nothing is
-renumbered while you are driving: unplug the pad on `Joystick[1]` and
-`Joystick[2]` carries on being `Joystick[2]`, and a pad plugged back into the
-slot it left picks up its old joystick with nothing to re-do.
-
-You cannot see slot numbers on the hardware — a wired Xbox pad has no quadrant
-light — so with two or more pads the bench **buzzes each one in turn** during
-bring-up and prints which `Joystick[]` it just buzzed. Hold the pads while it
-does. `-NoIdentify` turns that off, and a third-party pad with no rumble motors
-stays quiet, which is why the same mapping is printed on screen as well.
-
-The virtual devices also carry their index in the *name* the GUI shows, so the
-*System Joysticks* list reads `canable-bench pad 0 (Xbox 360 Controller)`,
-`… pad 1`, and so on. **Drag each one onto the matching `Joysticks[]` slot** the
-first time, and leave **Map gamepad** ticked. The bindings are saved in your
-project's `simgui-ds.json`.
-
-> All four pads share one controller-database GUID, because they share one
-> identity — the same thing that happens with two identical real Xbox pads on a
-> real Driver Station. The saved bindings are matched by that GUID, so if they
-> ever come back attached to each other's slots, drag them again; the names in
-> the list tell you which is which.
-
-How many pads exist is decided at bring-up, from what is plugged in: enough to
-reach the **highest** occupied XInput slot, and never fewer than one. Slots fill
-from 0 upwards as you plug pads in, so that normally means "one per pad". If
-there is a gap — pads in slots 0 and 2, nothing in 1 — the bench says so, and the
-joystick in the middle exists and reads neutral. Unplug and replug the pads in
-order if you would rather the numbers ran without a hole.
-
-Three things to know:
-
-- **Start the bench before you expect a pad to appear.** The GUI enumerates
-  joysticks once, at startup. The bench creates the virtual pads during
-  bring-up, before the robot launches, so they are always there in time — but a
-  pad plugged into Windows *after* the sim window opens can only be used if a
-  virtual pad was already waiting for its slot. A controller plugged into slot 0
-  or 1 of a two-pad session picks up straight away; one plugged into slot 2 of
-  that session cannot, and the bridge's window says so. **`-Pads 4` is the
-  answer if people will be arriving with controllers** — it reserves all four
-  joysticks up front, at the cost of joysticks in the sim's list that nothing is
-  holding yet.
-- **Xbox pads only.** XInput does not see a DualSense, DualShock or 8BitDo
-  running in DirectInput mode. Most of those have a switch or a key combination
-  that puts them into XInput mode; there is no USB-passthrough fallback any more.
-- **A pad that goes away is held at neutral, not frozen.** Unplug one mid-session
-  and its joystick reads centred with every button released, while the other pads
-  carry on untouched.
-
-If the bridge stops for any reason — you close its window, the session ends,
-Windows stops talking — every axis and button on **every** pad is driven back to
-neutral immediately. That matters more than it sounds: `leftTrigger` is bound to
-`arm.runFast()` at 6 V in the workshop project, and a link that simply stopped
-would leave the last value latched. All four pads travel down one TCP connection
-precisely so that this is one event on one path rather than four that have to
-agree.
-
-The alternative that needs no pad at all is `DriverStationSim.setJoystickAxis` /
-`setJoystickButton`, injecting values from your own code.
-
 ### Why there is no Driver Station shortcut (checked, not assumed)
 
-The obvious way to avoid all of this is to let a Driver Station on Windows supply
-the joysticks over `halsim_ds_socket`, which `run-robot.sh` already loads. That
-does not work on WPILib 2027 alpha-6, for three separate reasons — all measured
-on this bench rather than inferred:
+The obvious way to avoid writing a driver station is to let the real one on
+Windows supply enable and joysticks over `halsim_ds_socket`. That does not work
+on WPILib 2027 alpha-6, for three separate reasons — all measured on this bench
+rather than inferred:
 
 1. **The extension is a stub.** `HALSIM_InitExtension` in
    `libhalsim_ds_socket.so` prints `DriverStationSocket Initializing.`, registers
@@ -708,24 +578,20 @@ on this bench rather than inferred:
    `ThisIsAHackDontCallThis()`, which has **zero call sites** in the library.
    Confirmed at runtime too: with the robot up and the extension reporting
    `Successfully loaded extension`, `ss -lunp` shows **no UDP 1110** and
-   `ss -ltnp` shows **no TCP 1740**. No DriverStation port is opened at all: the
-   only ports this program listens on are 5810 for NetworkTables and 1250 for
-   Phoenix's own diagnostics server (section 6). Waiting for the next alpha does not help — alpha-7 drops this
-   protocol entirely in favour of SystemCore's `mrclib`.
+   `ss -ltnp` shows **no TCP 1740**. The only ports the program listens on are
+   5810 for NetworkTables and 1250 for Phoenix's own diagnostics server
+   ([section 5](#5-tuner-x)). Waiting for the next alpha does not help — alpha-7
+   drops this protocol entirely in favour of SystemCore's `mrclib`.
 
    If you want to check this yourself, the library on the bench matches allwpilib
-   tag `v2027.0.0-alpha-6` (commit `878da3d`), and `ThisIsAHackDontCallThis` has no
-   caller anywhere in that tree:
+   tag `v2027.0.0-alpha-6` (commit `878da3d`), and `ThisIsAHackDontCallThis` has
+   no caller anywhere in that tree.
 
-   ```bash
-   wsl -d Ubuntu-24.04 -- nm -DC /opt/bench/jni/libhalsim_ds_socket.so | grep Hack
-   ```
-2. **Windows cannot reach a WSL UDP port over `127.0.0.1` anyway.** WSL2's
-   localhost forwarding relay is TCP-only in NAT mode. Bind UDP and TCP on the
-   same wildcard port inside WSL and send to `127.0.0.1` from Windows: the TCP
-   byte arrives, every datagram is dropped. UDP works fine addressed to the VM's
-   own IP (`wsl -d Ubuntu-24.04 -- hostname -I`), which changes on every boot.
-   This is why Tuner X on `127.0.0.1` works — 1250 is TCP.
+2. **A datagram would not reach the guest anyway.** The guest is behind QEMU's
+   slirp networking and is reachable only through the TCP ports the launcher
+   forwards by name. UDP 1110 is not one of them, and adding it would be adding a
+   forward for a socket nothing binds.
+
 3. **The DS protocol carries no OpMode.** In 2027 the active OpMode arrives
    through the HAL control word, written by `HALSIM_SetDriverStationOpMode`,
    which only `halsim_gui` calls. A Driver Station could set enable, mode and
@@ -736,22 +602,17 @@ is the simulation-side plumbing that is not there yet, and 2027's move to
 SystemCore replaces the robot↔DS transport, so the 2026 DS is not a fallback.
 
 **So the bench grew its own.** All three obstacles above are about a *protocol* —
-a DS process talking to a robot process over a socket that is either a stub, or
-UDP that WSL will not carry, or too narrow to describe an OpMode. None of them
+a DS process talking to a robot process over a socket that is either a stub, or a
+datagram nothing carries, or too narrow to describe an OpMode. None of them
 applies to a driver station that is already inside the robot's JVM and writes the
-HAL control word directly, which is what `wsl/BenchDS.java` does and what
-[`-WebDS`](#the-driver-station-in-a-browser--webds) runs. It is the Simulation
-GUI's Enable button with the window taken off and a browser put on instead, and it
-is measured against a Talon FX there rather than reasoned about here.
-
-**Do not try `networkingMode=mirrored` to fix the localhost problem.** On this
-Windows build (25H2, 26200.9168, with `fse.sys` 10.0.26100.8972 from KB5121003)
-mirrored mode is reported to fail outright — the switch extension vetoes the NIC
-and WSL comes up with no network at all, rather than falling back to NAT.
+HAL control word directly, which is what `guest/BenchDS.java` does. It is the
+Simulation GUI's Enable button with the window taken off and a browser put on
+instead, and it is measured against a Talon FX above rather than reasoned about
+here.
 
 ---
 
-## 6. Tuner X
+## 5. Tuner X
 
 While `run-bench.ps1` is running, point Tuner X at:
 
@@ -760,11 +621,11 @@ While `run-bench.ps1` is running, point Tuner X at:
 ```
 
 Phoenix runs its diagnostics server **in-process** on port 1250 — the same
-channel it uses against a roboRIO — and WSL2 forwards listening ports to Windows
-localhost. You get device configuration, self-test and firmware tools while your
-code is running, exactly as on a robot.
+channel it uses against a roboRIO — and the launcher forwards that port out of
+the guest to Windows localhost. You get device configuration, self-test and
+firmware tools while your code is running, exactly as on a robot.
 
-It only exists while something the bench started is running. Close the sim and
+It only exists while something the bench started is running. Stop the robot and
 Tuner X disconnects; that is expected, not a fault.
 
 ### Tuner X with no robot code
@@ -785,8 +646,7 @@ signal — roughly every 100 ms. On a robot that comes from the Driver Station. 
 a CANivore bench it comes from Tuner X, whose built-in CANivore USB server calls
 `Unmanaged.feedEnable()` for you while Control is enabled. Here it comes from the
 bench writing the **HAL DriverStation control word** directly — the same word
-`libhalsim_gui`'s Enable button writes, which is why no GUI is needed to write it
-and why `-NoGui` can never enable anything.
+`libhalsim_gui`'s Enable button writes, which is why no GUI is needed to write it.
 
 **`Unmanaged.feedEnable()` on its own is not enough, and it fails in the most
 misleading way available.** It is tempting to stop there, because Phoenix's
@@ -811,9 +671,10 @@ an **FRC locked** device is fine here. (CTRE actuators become locked once they
 have been on a roboRIO CAN bus and then demand the Driver Station enable
 specifically. No factory default is needed for this mode.)
 
-**Verified end to end on real hardware**, no robot code and no GUI: Tuner X's
-Control tab driving a Talon FX at `deviceEnable=Enabled`, `motorV=1.5 V`,
-`vel=13.4 rot/s`, with the slider's value visible changing on the wire.
+**Verified end to end on real hardware**, no robot code and no driver station:
+Tuner X's Control tab driving a Talon FX at `deviceEnable=Enabled`,
+`motorV=1.5 V`, `vel=13.4 rot/s`, with the slider's value visible changing on the
+wire.
 
 **`-TunerOnly` needs a jar, but runs none of it.** It puts your project's shadow
 jar on the classpath as a *library bundle* — it is the copy of Phoenix and WPILib
@@ -832,221 +693,54 @@ request on the wire in this mode came from Tuner X.
 bus is armed for the whole session with no robot code watching it and no Enable
 that anyone has to press. Treat it the way you would a CANivore bench: unload the
 mechanism first. What protects you is the enable's own 100 ms lease — Ctrl-C, a
-closed terminal, a killed process, `wsl --shutdown` or a JVM crash all take the
+closed terminal, a killed process, a stopped guest or a JVM crash all take the
 output down within a tenth of a second, without needing any code of ours to run.
 
 ---
 
-## 7. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
 | `running scripts is disabled on this system` | PowerShell's execution policy, on a bench downloaded as a ZIP rather than cloned. Either use the installer exe, or `Get-ChildItem -Recurse <bench> \| Unblock-File` and launch with `powershell -ExecutionPolicy Bypass -File ...`. |
-| "Windows protected your PC" on the installer | Expected. `canable-bench-setup.exe` is not code-signed. **More info** → **Run anyway**, or clone the repository and run `setup.ps1` instead. |
-| `this machine has the old in-box WSL` | Windows shipped a WSL that cannot install a distro without prompting for a username, and setup would hang on that prompt. `wsl --update`, reboot, re-run. |
-| `stopping rather than spending 30 minutes on something an update removes` | Your kernel has neither the drivers nor a prebuilt set here. Run `wsl --update` and `wsl --shutdown`, then re-run setup: a 6.18 kernel has all four built in. Only if you genuinely cannot update, re-run with `BENCH_BUILD_MODULES=1` to build them (30 min, 12 GB) — it caches into `prebuilt/<kernel>/`, so **commit and push that folder**. |
-| `gs_usb will not load on this kernel` | A candleLight adapter on a 6.6 kernel whose `can-dev` lacks `CONFIG_CAN_RX_OFFLOAD`. Re-run `setup.ps1` (it now builds a matching `can-dev`), or `wsl --update` to a 6.18 kernel where it works out of the box. slcan-firmware adapters are unaffected. |
+| "Windows protected your PC" on the installer | Expected. `canable-bench-setup.exe` is not code-signed. **More info** → **Run anyway**, or clone the repository and read every line first. |
+| The exe is blocked, quarantined or vanishes | Not SmartScreen. See [When Windows will not let it run](#when-windows-will-not-let-it-run). |
+| `there is no vm\qemu\qemu-system-x86_64.exe` / `no guest image` | A clone rather than an install. Those two are release assets: unzip `qemu.zip` into `vm\qemu\` and put `bench.qcow2` in `vm\`. |
+| `the guest never answered on 127.0.0.1:5808` | The guest did not finish booting. `vm\vm-console.log` is what it printed on the way up; `vm\vm-stderr.log` is what QEMU said. A kernel panic there is [a known intermittent](#two-ways-an-emulated-cpu-lies-and-what-to-do-about-them) and gets one automatic retry. |
+| `qemu-system-x86_64.exe` exits instantly with nothing on screen | Usually Defender **ASR** — most often *Block executable files from running unless they meet a prevalence, age, or trusted list criterion*. Read `vm\vm-stderr.log` first in case it is something ordinary. |
+| `protocol N, this launcher speaks 1` | The guest image and the checkout disagree. Update the bench, or `vm\start-vm.ps1 -Reset` if you replaced the image. |
+| `the CAN path is stuck` | QEMU's socket chardev is holding a dead connection and will never accept another relay. `vm\start-vm.ps1 -Stop`, then run again. |
+| `no CANable found` | Windows cannot see the adapter as a COM port. Check it is an **slcan** device (`16d0:117e`) and not a candleLight one — the latter cannot work here at all. `[System.IO.Ports.SerialPort]::GetPortNames()` lists what Windows has. |
+| `more than one CANable is plugged in` | One relay carries one bus. Unplug the other, or name the port: `vm\can-relay.ps1 -Com COM7`. |
+| `the CANable is attached to WSL` | Something on this machine handed the adapter to Linux with `usbipd`, and while it holds it Windows has no COM port at all. `usbipd detach --busid <n>` gives it back. Needs no administrator. |
+| The COM port cannot be opened | Close Tuner X and any serial terminal — they take the port exclusively. If it still fails on a managed machine it is a device-installation or removable-storage policy. |
 | `frames in 2s: 0` / `nothing is talking on <bus>` | Device unpowered, mis-wired, or unterminated. Check the status LED first — dark means no power. The software half of the rig is fine when you see this; do not go looking at natives. |
-| `could not write the bus report` / `has no line reading frames=` | The bench will not say "bench is up" when it cannot record what answered on the wire, because every later check of the bus reads that one file. The first message is a full or read-only WSL disk - check it with `wsl -d Ubuntu-24.04 -- df -h /`. The second means the file is there but nothing can parse it; `wsl -d Ubuntu-24.04 -- cat -A /opt/bench/bus-report` shows the padding or stray carriage return that did it. |
+| `slcand failed` | Usually a race on the serial console. The script retries once; if it persists, stop the guest and run again. |
+| `could not write the bus report` / `has no line reading frames=` | The bench will not say "bench is up" when it cannot record what answered on the wire, because every later check reads that one file. The first message is a full guest disk; the second means the file is there but nothing can parse it. |
+| `the bus report was written by a different run` | Two sessions overlapping, or an interrupted one. Run again; if it repeats, `vm\start-vm.ps1 -Stop` and start clean. |
 | `the Windows build failed` | It is your project's own build. Fix it in the editor; the bench never sees code Gradle refused to compile. |
 | `no shadow jar in build\libs` | Run `.\gradlew.bat shadowJar` once. `-SkipBuild` cannot launch a jar that was never built. |
 | `cannot tell which one is yours` | Two `*-all.jar` files, usually after renaming the project folder. Delete `build\libs` and rebuild. |
 | `more than one Phoenix6 vendordep` | Two `Phoenix6-*.json` files in your project's `vendordeps/` — a hand-copied vendordep, or a merge that kept both sides. Nothing can tell which one your code is built against, so neither the natives download nor the version-drift check will guess. Delete the stale one and re-run. |
 | `could not read a "version" out of ...` | The Phoenix vendordep is not valid JSON, or has no `version` key. Without it nothing can confirm the hardware natives match your code, so the launch stops. Re-add the vendordep in VS Code. |
-| `build files changed since the natives were extracted` | Not an error. A vendordep or the GradleRIO version moved, so the Linux natives are being refreshed. Takes a few seconds. |
-| `gradle could not extract the linux natives` | Usually no network on a first run, or a vendordep version that does not exist. Re-run; `-RefreshNatives` forces a retry. |
-| `is NOT the pristine simulation build` | Something overwrote `/opt/bench/jni` with hardware libraries, which would make the ABI checks meaningless. `wsl -d Ubuntu-24.04 -- rm -rf /opt/bench/jni`, then re-run. |
-| `no CAN adapter visible in WSL` | Adapter still owned by Windows. `usbipd list`, then `usbipd attach --wsl --busid <n>`. |
-| `kernel changed underneath the bench` | WSL updated its kernel, so the modules no longer match. Re-run `setup.ps1`. |
-| `Phoenix reported 'sim'` | Hardware natives didn't load. Re-run `setup.ps1`; check `JNI ABI parity` in the output. |
+| `build files changed since the natives were extracted` | Not an error, but not a quick run either: a vendordep or the GradleRIO version moved, so the Linux natives are being re-extracted on an emulated CPU. Expect about twelve minutes. |
+| `gradle could not extract the linux natives` | Usually no network on a first run, or a vendordep version that does not exist. Re-run; `-RefreshNatives` forces a retry. A `SIGILL` in the log instead means the guest is running the wrong CPU model — see [above](#two-ways-an-emulated-cpu-lies-and-what-to-do-about-them). |
+| `is NOT the pristine simulation build` | Something overwrote `/opt/bench/jni` with hardware libraries, which would make the ABI checks meaningless. `vm\start-vm.ps1 -Reset` and run again. |
+| `Phoenix reported 'sim'` | Hardware natives did not load. Check the `JNI ABI parity` lines in the output; `-RefreshNatives` re-stages them. |
 | `never printed 'CANbus Connected: <bus>'` | The robot ran its whole window and never opened a bus. Look for an exception in the full log; if the log simply stops partway through startup, this machine needs a longer window. Raise `$window` in `run-bench.ps1`; it bounds the robot only, so raising it costs nothing else. |
 | `the robot program never started` | `run-robot.sh` stopped before it launched java. The `[FAIL]` line above it says why, usually stale natives or a half-swapped overlay. |
 | `hit its ...s backstop` | Staging (the ~250 MB native copy) did not finish in time, so the robot was cut off rather than given its window. A slow or busy machine, not a broken robot. Re-run; if it repeats, give staging a bigger allowance in `run-bench.ps1`. |
 | `JNI ABI mismatch` | A Phoenix upgrade broke the drop-in assumption. **Stop and investigate** — do not work around it. |
-| `could not copy natives into ...` / `cannot open the bench lock at ...` | Ownership clash from something running as the wrong user. `wsl -d Ubuntu-24.04 -u root -- chown -R frc:frc /opt/bench`, then re-run. |
-| `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Close the other Simulation GUI window, or Ctrl-C its terminal, then retry. If there is no window — the terminal was closed and the process was orphaned — stop it from PowerShell with `wsl -d Ubuntu-24.04 -- kill <pid>` (the message prints the pid), or bluntly `wsl -d Ubuntu-24.04 -- pkill -f "[r]obot.jar"`. Do **not** type `kill <pid>` on its own: in PowerShell that is `Stop-Process` against a *Windows* pid. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
-| `hardware native missing: ...PhoenixTools...` | The CTRE tools archive didn't extract. Re-run `setup.ps1`; the harness refuses to launch half-swapped rather than run on a mixed library set. |
-| Controller not in the GUI | Drag it from *System Joysticks* onto the matching *Joysticks[]* slot and tick **Map gamepad**. If it is not in *System Joysticks* at all, the bridge is not running — re-run and check the bridge's minimised window for an error. If the bench said "no XInput controller found", Windows cannot see the pad at all — wake it with its Guide button, or switch it into XInput mode. |
-| `no XInput controller found` | The pad is off, asleep, or in DirectInput mode. Press its Guide button to wake it; for a DualSense or 8BitDo, switch it to XInput mode. `Joystick[0]` still exists and reads neutral, and a pad plugged in during the session picks it up without a restart. |
-| A second pad does nothing | It went into an XInput slot this session has no virtual pad for. The number of pads is fixed at bring-up because the GUI enumerates joysticks once, at startup. Restart with `-Pads 4` to reserve all four up front. The bridge's minimised window says which slot the new pad landed in. |
-| Two pads, and the bindings are swapped | Drag them onto the slots you want in *System Joysticks* — the device names carry the index (`canable-bench pad 0`, `… pad 1`). All the pads share one GUID, so a saved `simgui-ds.json` cannot always tell them apart, exactly as with two identical real Xbox pads. |
-| Pads did not buzz during bring-up | Only happens with two or more, and never with `-NoIdentify`. Some third-party XInput pads have no rumble motors; the printed `Joystick[N] <- XInput slot N` map says the same thing. |
-| `Device busy (exported)` | Unplug and replug the controller, then retry. |
-| Motor won't move | The robot is disabled. Press **Enable** in the GUI. If you started with `-NoGui` there is no GUI and no Enable — nothing can enable that run, so restart without it, or use `-TunerOnly` if what you actually want is Tuner X. |
-| Motor won't move under `-TunerOnly` | Ask the device rather than the bench — `unmanaged feed: true` in the banner is a **local flag** and says nothing about what the device believes. `DriverStation enabled: true` is the line that matters. If both are true and it still will not move, the usual cause is a **stale Tuner X session**: restarting the bench drops the diagnostics connection, and a Control tab left open from the previous run keeps its slider but commands nothing. Reconnect Tuner X to `127.0.0.1`, re-enable Control, and drag again. |
-| Tuner X shows the device but the Control tab does nothing | Same thing, nearly always. Watch the device's `mode` — if it reads `VoltageOut` while the output stays at 0, Tuner has latched a mode but is sending no live value, which is what a dead control session looks like. Reconnect. |
-| `no javac in ...` | `-TunerOnly` compiles `TunerServer.java` at launch, so it needs a JDK where the other modes need only a runtime. Re-run `setup.ps1`. |
+| `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Ctrl-C the other terminal, then retry. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
+| `hardware native missing: ...PhoenixTools...` | The CTRE tools archive did not extract. `-RefreshNatives` re-fetches it; the harness refuses to launch half-swapped rather than run on a mixed library set. |
+| `no javac in ...` | `-TunerOnly` compiles `TunerServer.java` at launch, so it needs a JDK. The guest image ships one; if this appears, the image is not the one this checkout expects. |
 | `no jar in build\libs to take Phoenix and WPILib from` | `-TunerOnly` runs no robot code but still borrows Phoenix and WPILib from your shadow jar, because that is the copy known to match the natives. Any jar will do, however old: `.\gradlew.bat shadowJar` once. |
-| `SIGSEGV ... libhalsim_gui.so ... wpi::glass::Window::Display()` | You closed the **GUI window** rather than pressing Ctrl-C in the terminal. The faulting instruction is the first member access in that function, so the GUI called `Display()` on a window it had already freed: closing the window starts tearing the window list down while the robot's display loop is still walking it. A WPILib alpha race, not yours and not the bench's — but you can avoid it entirely. **Stop the robot with Ctrl-C in the terminal**, and close the window afterwards if it is still there. It is intermittent, it happens after the robot has stopped, and the `hs_err_pid*.log` it leaves in your project is empty (the JVM died too hard to write it); delete it. **See the safety note below** — a crash means no clean shutdown. |
-| `slcand failed` | Usually a race with `cdc_acm`. The script retries once; if it persists, replug the adapter. |
-
-Reclaim space after a from-source module build:
-
-```powershell
-wsl -d Ubuntu-24.04 -u root -- rm -rf /usr/src/wsl-kernel   # ~12 GB
-```
-
-Setup re-clones it automatically if it is ever needed again. Note the WSL virtual
-disk does not shrink on its own; use `wsl --manage Ubuntu-24.04 --resize` or
-`Optimize-VHD` if you want the space back on Windows.
-
----
-
-## 8. School computers: no WSL, no Hyper-V, no administrator
-
-Everything above needs WSL2, and WSL2 needs `wsl --install` in an administrator
-PowerShell and a reboot. On a school computer a student has neither, and asking
-IT to install a Linux subsystem on a lab machine is not a conversation that ends
-well. This section is the answer to that: the same bench, the same code, the same
-hardware, in a Linux guest running under QEMU **in pure software emulation** —
-which needs no hypervisor, no driver, no service and no elevation at any point.
-
-Download **`canable-bench-vm-setup.exe`** from the
-[releases page](https://github.com/JosephTLockwood/canable-bench/releases) and
-run it. It unpacks the bench into `%USERPROFILE%\canable-bench`, fetches two more
-files from the same release, and writes a `run-bench.cmd` you double-click every
-session after that.
-
-### Why this works where the normal edition does not
-
-Four separate things had to be true, and each of them is a decision rather than a
-lucky accident:
-
-1. **QEMU is a plain user-mode program.** It is a folder of DLLs and one .exe,
-   unpacked into your own profile. Nothing is registered, installed or
-   configured, and nothing asks for elevation.
-2. **The guest runs in TCG — software emulation — not virtualisation.** Hardware
-   acceleration on Windows means the Windows Hypervisor Platform, which is a
-   Windows *feature* and therefore an administrator. TCG needs none of it. If
-   somebody has already enabled WHPX the bench uses it and gets faster; that is a
-   bonus and never a requirement.
-3. **The CANable never leaves Windows.** It is an slcan-firmware adapter, which
-   Windows presents as a COM port on its own in-box `usbser` driver — no driver
-   to install, and no `usbipd` to hand the device to Linux. `vm\can-relay.ps1`
-   copies its bytes between that COM port and a socket, and the guest sees a
-   virtio console it drives `slcand` on. **A candleLight/gs_usb adapter cannot
-   work here** — it is a raw USB device with no serial interface, so reaching it
-   would need USB passthrough, which needs a driver, which needs an
-   administrator.
-4. **There is no window to open.** A headless guest has no display, so the
-   Simulation GUI cannot run — which is exactly why
-   [`-WebDS`](#the-driver-station-in-a-browser--webds) was built first. Enable,
-   the OpMode list, the live log and the gamepads are served to your browser
-   through a forwarded port, and that port is the only thing that has to get out
-   of the VM.
-
-### Running it
-
-```powershell
-%USERPROFILE%\canable-bench\run-bench.cmd
-```
-
-or, spelled out:
-
-```powershell
-C:\path\to\canable-bench\run-bench.ps1 -Backend vm
-```
-
-`-Backend` decides which Linux the bench reaches — `wsl`, `vm`, or `auto`, which
-picks `wsl` when that distribution is present and `vm` when it is not. On a
-machine with no `wsl.exe` that is not a preference but the only answer. The
-installer pins `-Backend vm` into `run-bench.cmd` deliberately: if WSL ever
-appears on the machine, that is not a reason to start using a bench nobody set up.
-
-Everything else is the same. `-TunerOnly`, `-SmokeTest` and `-WebDS` all work on
-both backends, the same scripts run inside Linux, and the session says the same
-things in the same order — which is what makes a problem on one reproducible on
-the other.
-
-The VM is left **running between sessions** on purpose. Booting costs forty
-seconds and everything expensive a session builds lives on its disk, so starting
-the bench twice in a lesson should cost one boot. Manage it directly with:
-
-```powershell
-vm\start-vm.ps1 -Status     # what is running, and on which ports
-vm\start-vm.ps1 -Stop       # shut the guest down cleanly
-vm\start-vm.ps1 -Reset      # throw its disk away and start again
-```
-
-`-Reset` is cheap because the published image is never written to: the guest
-writes to a copy-on-write overlay (`vm\disk.qcow2`) layered over it, so resetting
-deletes one file instead of costing another 800 MB download — and the image's
-SHA-256 stays checkable for the life of the install.
-
-### What it costs
-
-Measured on this machine (Ryzen 7 5800H), guest at 4 vCPU and 3 GB, against a
-Talon FX over the CANable at 1 Mbit:
-
-| | pure emulation (TCG) | with WHPX, where it is enabled |
-|---|---|---|
-| Boot, to the guest answering | **52 s** | 10 s |
-| A whole session, warm — push, stage, verify | **57 s** | 21 s |
-| A whole session, **cold**, first run on a project | **713 s** | 55 s |
-| `run` to the driver station serving, warm | **38 s** | 7 s |
-| Driver-station control tick (asking for 20 ms) | **21.8 ms mean, 27.5 ms worst** | 20.8 / 22.5 ms |
-| QEMU on the Windows side, robot running | ~105% of one core, 1.8 GB | lower |
-| CAN frames in one session | 28,660 rx / 5,024 tx, **0 errors, 0 drops, 0 missed** | same |
-
-The cold figure is the one to plan a lesson around, and almost all of it is the
-native extraction described below — **713 seconds against 57** for the same
-session once the guest has done it. A second client polling the driver station (a
-browser *and* a script, say) moves the control tick to about 24 ms mean and 29 ms
-worst; the robot's own loop is 20 ms, so there is room but not a lot of it.
-
-These are with the CPU model the bench actually asks for. `-cpu max` boots in
-38 s and does the cold session in 543, and it is **not** what ships — see the note
-on SIGILL below. Fourteen seconds of boot is a cheap price for a bench that does
-the same thing twice.
-
-And on the wire, which is the only evidence that counts. `candump` for five
-seconds either side of pressing Enable in the browser, with the left trigger held:
-
-| CAN ID | disabled | enabled |
-|---|---|---|
-| `000401BF` — CTRE's enable broadcast | `34 00 80 …` | **`35 00 80 …`** |
-| `02041D9F` — device `0x1F` = **Talon FX 31** | absent | **403 frames** |
-
-Identical to the same test on the WSL bench. A browser on Windows pressed a
-button, and a motor on an emulated Linux machine's CAN bus turned.
-
-Downloads, once: the guest image is **802 MB** compressed and QEMU is **42 MB**
-zipped (123 MB unpacked, trimmed from a 1.2 GB upstream build down to the import
-closure of the two programs the bench actually runs).
-
-### The natives problem, and what it costs
-
-This is the honest weak point of the VM edition, so it is worth stating plainly.
-
-The one thing Windows cannot produce is the **Linux** JNI natives — a Windows
-build extracts `.dll` files, and the shadow jar embeds no natives at all. On the
-WSL backend those are extracted by running Gradle inside Linux
-([why](#4-run-it-every-session)), keyed on a fingerprint of the files that declare
-the build. The VM backend does exactly the same thing, in a guest with an emulated
-CPU, and **that one step is the difference between a 53-second session and a
-543-second one** — Gradle downloads itself, resolves the project's dependencies
-and extracts 46 shared libraries, all on a CPU being simulated in software. It
-happens:
-
-- on the **first run** of a project on a given machine, and
-- whenever `build.gradle`, `settings.gradle`, `gradle.properties`,
-  `vendordeps/` or the Gradle wrapper properties change — because any of those
-  can change which natives resolve.
-
-It does **not** happen on an ordinary session. The launcher reads the fingerprint
-out of the guest before it starts anything expensive and says which kind of run
-this is going to be, so nobody is left watching a silent terminal wondering.
-
-Two things make it bearable, and a third would make it go away:
-
-- The guest keeps its Gradle cache, so a later refresh re-extracts from local
-  zips and never returns to the network.
-- The VM stays up between sessions, so a lesson pays this once at most.
-- **`benchd` accepts a pre-extracted natives bundle** over `POST /natives`, which
-  is the route out: one team project has one fingerprint, so a bundle extracted
-  once on a machine with a real CPU would let every school PC skip Gradle
-  entirely. That is not wired into the launcher yet — the endpoint and the
-  fingerprint reporting exist so that it can be.
+| The driver station page is blank or will not load | It is served from inside the guest on 5809. Give it the ten seconds the launcher warns about; if it never comes, the log tail in the terminal says whether the JVM started. |
+| No gamepad on the page | Press a button on it. Browsers hide a gamepad until it is used. If it still does not appear, it is not in XInput mode. |
+| The right stick drives the triggers | The layout dropdown. Your code imports `Gamepad`, not `NiDsXboxController`. [The trap](#the-gamepads-and-the-trap-in-them). |
+| Motor will not move | The robot is disabled. Press **Enable** on the page — and check the page is *visible*, because a hidden tab disables deliberately. |
+| Motor will not move under `-TunerOnly` | Ask the device rather than the bench — `unmanaged feed: true` in the banner is a **local flag** and says nothing about what the device believes. `DriverStation enabled: true` is the line that matters. If both are true and it still will not move, the usual cause is a **stale Tuner X session**: restarting the bench drops the diagnostics connection, and a Control tab left open from the previous run keeps its slider but commands nothing. Reconnect Tuner X to `127.0.0.1`, re-enable Control, and drag again. |
+| Tuner X shows the device but the Control tab does nothing | Same thing, nearly always. Watch the device's `mode` — if it reads `VoltageOut` while the output stays at 0, Tuner has latched a mode but is sending no live value, which is what a dead control session looks like. Reconnect. |
 
 ### When Windows will not let it run
 
@@ -1068,7 +762,7 @@ To tell an application-control block from an antivirus one without guessing:
 # Is application control blocking this exact file? (may need IT to run)
 Get-AppLockerPolicy -Effective -Xml | Out-File "$env:TEMP\policy.xml" -Encoding utf8
 Test-AppLockerPolicy -XmlPolicy "$env:TEMP\policy.xml" `
-  -Path .\canable-bench-vm-setup.exe -User Everyone
+  -Path .\canable-bench-setup.exe -User Everyone
 
 # Did antivirus take it?
 Get-MpThreatDetection | Select-Object -Last 5 InitialDetectionTime, Resources
@@ -1083,35 +777,36 @@ see the log, you cannot fix the cause either, and the fallback is the answer.
 ### The fallback: one Linux box the whole team browses to
 
 If a school PC will not run the installer, nothing about the bench has to change —
-only where it runs. `-WebDS` serves the driver station over HTTP, so a single
-Linux machine the team owns (an old laptop, a Raspberry Pi 4 or better) with the
-CANable plugged into it *is* the bench, and every student reaches it with a
-browser. No installer, no policy, nothing on the school PC but a URL.
+only where it runs. The driver station is served over HTTP, so a single Linux
+machine the team owns (an old laptop, a Raspberry Pi 4 or better) with the CANable
+plugged into it *is* the bench, and every student reaches it with a browser. No
+installer, no policy, nothing on the school PC but a URL.
 
-The Linux half mostly carries over, and the parts that do not are the parts that
-exist *because* of WSL. `bench-up.sh`, `stage.sh`, `run-robot.sh`, `BenchDS.java`
-and `benchd.py` are ordinary Linux and need nothing changed. `setup.sh` is the
-exception: much of it builds and installs kernel modules that Microsoft's WSL
-kernel does not ship, and a real distribution ships `slcan`, `vcan` and `can-dev`
-already — so on a normal box you want its package list (`can-utils`, `rsync`,
-`unzip`, `curl`, `gawk`, `binutils`, `psmisc`, a JDK) and its `fetch_natives`
-function, not the module work. `vm/build-image.sh`'s cloud-init block is the
-shortest description of what a from-scratch bench box actually needs.
+Everything in `guest/` is ordinary Linux and needs nothing changed —
+`bench-up.sh`, `natives.sh`, `stage.sh`, `run-robot.sh`, `BenchDS.java` and
+`benchd.py` all run on a normal distribution as they are. What a from-scratch
+bench box needs installed is exactly the package list in `vm/build-image.sh`'s
+cloud-init block: `can-utils`, `rsync`, `unzip`, `curl`, `gawk`, `binutils`,
+`psmisc`, `linux-modules-extra-$(uname -r)` and a JDK. On a real distribution the
+CANable is a plain `/dev/ttyACM0` and there is no relay in the picture at all.
 
-Then, with the CANable on `/dev/ttyACM0` and `/opt/bench` populated:
+Then, with `/opt/bench` populated:
 
 ```bash
-sudo BENCH_RUN_ID=box BENCH_PADS=0 /opt/bench/bench-up.sh canivore
-BENCH_WEBDS_BIND=0.0.0.0 WEBDS=1 BENCH_BUS=canivore /opt/bench/run-robot.sh
+sudo BENCH_RUN_ID=box BENCH_CAN_TTY=/dev/ttyACM0 /opt/bench/bench-up.sh canivore
+MODE=webds BENCH_BUS=canivore /opt/bench/run-robot.sh
 ```
 
-**Read this before you do that.** `BENCH_WEBDS_BIND=0.0.0.0` puts the Enable
-button on the network, and there is **no authentication of any kind** on it: the
-Enable is a POST with no credential, and anyone who can reach the port can arm the
-bus. That is fine on an isolated switch or a robot-lab VLAN and is not fine on a
-school network. The heartbeat, the ownership rule and the 100 ms Phoenix lease all
-still hold — whoever last pressed Enable holds it, and it dies with their page —
-but none of those decide *who* is allowed to press it.
+**Read this before you do that.** The driver station binds the wildcard address
+by default (`BENCH_WEBDS_BIND`, `0.0.0.0`), which is harmless inside the guest —
+nothing reaches it there but one forwarded port on Windows loopback — and is a
+different thing entirely on a box plugged into a school network. There is **no
+authentication of any kind** on that page: the Enable is a POST with no
+credential, and anyone who can reach the port can arm the bus. That is fine on an
+isolated switch or a robot-lab VLAN. The heartbeat, the ownership rule and the
+100 ms Phoenix lease all still hold — whoever last pressed Enable holds it, and it
+dies with their page — but none of those decide *who* is allowed to press it. Set
+`BENCH_WEBDS_BIND=127.0.0.1` if the box is the only thing that should drive it.
 
 ---
 
@@ -1119,81 +814,91 @@ but none of those decide *who* is allowed to press it.
 
 Worth understanding, because the failure modes are otherwise baffling.
 
-**The 6.6 WSL kernel is missing three things.** It ships the SocketCAN protocol
-stack (`CONFIG_CAN`, `CAN_RAW`, `CAN_DEV`) but **no CAN interface drivers at
-all** — no `slcan`, no `gs_usb`, not even `vcan` — and **no joystick support**
-(`CONFIG_INPUT_JOYDEV` unset). So an adapter and a gamepad both enumerate and do
-nothing, and the bench has to supply `slcan`, `vcan`, `gs_usb` and `joydev`
-itself. (`evdev` is the one the sim needs: GLFW — which is what `libhalsim_gui`
-uses to read joysticks — scans `/dev/input` for `^event[0-9]+$` and has no
-`joydev` path at all. `joydev` is staged anyway, because it is what creates the
-`/dev/input/js*` nodes that `jstest` and the bench's own device listing read.)
+**Windows never runs a shell in the guest.** There is no `wsl.exe` to reach
+through and no SSH the launcher depends on, so everything Linux-side happens
+through one HTTP daemon: `guest/benchd.py`, on a forwarded port. The launcher
+pushes files to it, asks it to run one phase at a time, and polls a byte offset
+for the log. `lib\Benchd.ps1` is the only thing that talks to it, and it speaks
+nothing but PowerShell 5.1's own `Invoke-WebRequest` — because the machine this
+was built for has nothing else installed.
 
-**Microsoft fixed this in the 6.18 kernel**, which enables all four plus a dozen
-other CAN adapters. Setup reads `/proc/config.gz` and, when the kernel already
-has them, stages nothing at all — so on a current WSL none of the machinery
-below runs. It reads the *config*, not `/lib/modules`, because on a machine that
-has run the bench once the overlay already contains the bench's own copies and
-looking at files on disk would answer its own question.
+**The CANable never leaves Windows.** It is an slcan-firmware adapter, which
+Windows presents as a COM port on its own in-box `usbser` driver. `vm\can-relay.ps1`
+copies bytes between that COM port and a QEMU socket chardev; inside the guest
+that chardev is a virtio console (`/dev/hvc0`) which `slcand` drives, producing an
+ordinary SocketCAN interface. So there is no driver to install and no device to
+hand over — and that one property is what makes the whole thing possible without
+an administrator.
 
-**`gs_usb` is the exception that proves it.** On 6.6, `gs_usb.ko` calls
-`can_rx_offload_*` symbols that Microsoft's `can-dev.ko` — built without
-`CONFIG_CAN_RX_OFFLOAD` — does not export, so it fails to load with eight
-`Unknown symbol` lines. Setup now builds a matching `can-dev` alongside it and
-`bench-up.sh` loads that first; 6.18 sets `CONFIG_CAN_RX_OFFLOAD=y` and the
-problem does not arise. If you have a candleLight/gs_usb adapter (`1d50:606f`),
-a 6.18 kernel is the path of least resistance by some margin.
-
-**WSL wipes those modules on every boot.** `/lib/modules` is an overlay rebuilt
-from a read-only lower layer each time the VM starts, so a `wsl --shutdown`
-silently removes them. `bench-up.sh` reinstalls them from `/opt/bench/modules`
-at every bring-up, which is why this is invisible to you.
-
-**Only the jar crosses the boundary.** You build on Windows; the launcher copies
+**Only the jar crosses the boundary.** You build on Windows; the launcher pushes
 `build/libs/*-all.jar` to `/opt/bench/run/robot.jar` and nothing else. That is
 safe because the shadow jar contains **zero** native libraries — every `.so` is
 loaded from `java.library.path` — so the same jar is correct on either platform.
-Checked, not assumed: a Windows-built and a WSL-built jar of this project match
+Checked, not assumed: a Windows-built and a Linux-built jar of this project match
 entry for entry, all 3127 of them, CRC by CRC.
 
-**Except the Linux natives, which Windows cannot produce.** A Windows build
+### The natives problem, and what it costs
+
+This is the honest weak point, so it is worth stating plainly.
+
+The one thing Windows cannot produce is the **Linux** JNI natives. A Windows build
 extracts `.dll` files, and WPILib publishes no `linuxx86-64` artifacts into the
 offline maven repo that ships with the Windows installer. So `/opt/bench/deps`
 holds a Gradle project with **no source at all** — just `build.gradle`,
 `settings.gradle`, `vendordeps/`, `gradle/wrapper/` and `.wpilib/` — and
-GradleRIO's `extractReleaseNative` task runs there in about five seconds to
-produce the 46 Linux libraries. That task has no dependency on `compileJava`,
-which is what makes a source-less project work.
+GradleRIO's `extractReleaseNative` task runs there to produce the 46 Linux
+libraries. That task has no dependency on `compileJava`, which is what makes a
+source-less project work.
 
-That extraction is re-run only when the files that *declare* dependencies change.
-`stage.sh` hashes them and stores the hash next to the libraries it produced, and
-writes that stamp **last**, only after the libraries are confirmed on disk — so a
-refresh interrupted halfway is retried rather than trusted. Bumping the GradleRIO
-version in `build.gradle`, or a vendordep, changes the hash and forces a refresh;
-previously nothing at all watched the WPILib version.
+On a real CPU that takes about five seconds. On an emulated one it is **the
+difference between a 57-second session and a 713-second one** — Gradle downloads
+itself, resolves the project's dependencies and extracts 46 shared libraries, all
+on a CPU being simulated in software. It happens:
+
+- on the **first run** of a project on a given machine, and
+- whenever `build.gradle`, `settings.gradle`, `gradle.properties`,
+  `vendordeps/` or the Gradle wrapper properties change — because any of those
+  can change which natives resolve.
+
+It does **not** happen on an ordinary session. `stage.sh` hashes those files and
+stores the hash next to the libraries it produced, and writes that stamp **last**,
+only after the libraries are confirmed on disk — so a refresh interrupted halfway
+is retried rather than trusted. The launcher reads that fingerprint out of the
+guest before it starts anything expensive and says which kind of run this is going
+to be.
 
 One thing that check cannot see: an artifact **re-published under the same version
 string**, which alphas do. Gradle caches by coordinate, so nothing anywhere would
 notice. `-RefreshNatives` is the escape hatch; reach for it if a WPILib alpha is
 re-cut without the version moving.
 
+Two things make it bearable, and a third would make it go away:
+
+- The guest keeps its Gradle cache, so a later refresh re-extracts from local
+  zips and never returns to the network.
+- The guest stays up between sessions, so a lesson pays this once at most.
+- **`benchd` accepts a pre-extracted natives bundle** over `POST /natives`, which
+  is the route out: one team project has one fingerprint, so a bundle extracted
+  once on a machine with a real CPU would let every school PC skip Gradle
+  entirely. That is not wired into the launcher yet — the endpoint and the
+  fingerprint reporting exist so that it can be.
+
 Gradle drops the libraries in `/opt/bench/deps/build` and `stage.sh` syncs them
 into `/opt/bench/jni`, leaving two byte-identical copies of the same 46 files. It
 deletes Gradle's once the sync has been verified and stamped — about 250 MB, and
 nothing reads it again. Only the *extracted* copy goes: the downloaded artifacts
-stay in that coordinate-keyed cache, so a later refresh re-extracts from local
-zips and never returns to the network. (As with the kernel tree earlier, this
-frees space inside the distro; the WSL virtual disk does not shrink on its own.)
+stay in that coordinate-keyed cache.
 
-**GradleRIO loads the wrong Phoenix native.** For desktop simulation it extracts
-Phoenix's `*_Sim*` libraries, which route every device to a simulator regardless
-of the CAN bus string — silently, reporting `StatusCode.OK` and
-`isConnected() == true` for a bus that cannot exist. CTRE also ships real
-`linuxx86-64` hardware builds in the same vendordep, and they are ABI-identical
-— Phoenix6 exports 53 JNI symbols either way, PhoenixTools 205 — so we overlay
-them under the `_Sim` filenames and launch the jar directly instead of via
-`gradlew simulateJava`. `run-robot.sh` re-checks both libraries' export parity on
-every launch and refuses to start if it ever breaks.
+### GradleRIO loads the wrong Phoenix native
+
+For desktop simulation it extracts Phoenix's `*_Sim*` libraries, which route every
+device to a simulator regardless of the CAN bus string — silently, reporting
+`StatusCode.OK` and `isConnected() == true` for a bus that cannot exist. CTRE also
+ships real `linuxx86-64` hardware builds in the same vendordep, and they are
+ABI-identical — Phoenix6 exports 53 JNI symbols either way, PhoenixTools 205 — so
+the bench overlays them under the `_Sim` filenames and launches the jar directly
+instead of via `gradlew simulateJava`. `run-robot.sh` re-checks both libraries'
+export parity on every launch and refuses to start if it ever breaks.
 
 Both names matter. The hardware `libCTRE_Phoenix6.so` has a `DT_NEEDED` on the
 *plain* `libCTRE_PhoenixTools.so` while the sim build needs the `_Sim` name, so
@@ -1225,15 +930,19 @@ rather than assumed — searching them for SocketCAN support:
 
 There is no SocketCAN code in the Windows build. A pure-Windows version of this
 rig is not a matter of effort — the code does not exist to call. Linux is doing
-the one job only it can do: being the CAN transport.
+the one job only it can do: being the CAN transport. Which is also why it is worth
+carrying a whole emulated operating system around to get it.
 
 ### How to stop the robot, and what happens if it stops badly
 
 **Ctrl-C in the terminal.** That is the clean stop: the JVM runs its shutdown
 hooks, Phoenix commands neutral and closes the bus, and the harness's own cleanup
-runs after it. Closing the GUI window instead can race the window teardown against
-the display loop and take the JVM down with a `SIGSEGV` (see the troubleshooting
-row above).
+runs after it.
+
+Closing the browser tab is *safe* but is not the same act. It stops the heartbeat,
+which disables the robot inside 400 ms and centres every joystick — so nothing is
+moving — but the robot program is still running and the bus is still open. Ctrl-C
+is what ends the session.
 
 That distinction matters for more than tidiness. **A crash runs no shutdown
 hooks**, so Phoenix never commands neutral. What stops the motor then is the
@@ -1243,13 +952,13 @@ stops. That is hardware doing the right thing rather than software, and with the
 workshop `Arm` configured `NeutralMode.Coast` it coasts to a stop rather than
 braking.
 
-So never use "close the window" as the way to stop something that is moving.
+So never use "kill the window" as the way to stop something that is moving.
 Release the control or disable first, then stop, then close. It is also why the
 mechanism should be unloaded and free for any first test: on this rig the software
 is not the last line of defence, and once in a while it is not a line of defence
 at all.
 
-**Worth saying plainly:** a CANivore costs about $100 and is the supported,
+**Worth saying plainly:** a CANivore costs about $300 and is the supported,
 plug-in-and-go answer. This rig trades money for complexity. If the goal is
 "students plug in and it works", buying CANivores may genuinely be the better
 call, and this is the free fallback or the second station.
@@ -1260,10 +969,13 @@ call, and this is the free fallback or the second station.
   vendordep is a deliberate override. Nothing obliges CTRE to keep the two
   builds ABI-identical in future releases.
 - **Do not tune closed-loop gains on this rig.** slcan is a serial protocol and
-  materially slower than a CANivore. Timing was never characterised. Gains you
-  find here will not transfer to the robot.
+  materially slower than a CANivore, software emulation adds its own jitter on
+  top, and the timing was never characterised. Gains you find here will not
+  transfer to the robot.
 - **Good for:** verifying wiring and device IDs, exercising command and OpMode
   logic, teaching the framework, and Tuner X configuration.
 - **Trust the bus line, not the status code.** Assert on
   `[phoenix] CANbus Connected: can0` or on `isNetworkFD`. `StatusCode.OK` is
   returned by the simulator too.
+- **The driver station has no authentication.** It is bound to loopback for that
+  reason. The Enable button is a POST with no credential.

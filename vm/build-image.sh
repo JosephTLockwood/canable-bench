@@ -82,7 +82,7 @@ step "preflight"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$HERE")"
-[ -d "$REPO/wsl" ] || die "cannot find the bench scripts at $REPO/wsl
+[ -d "$REPO/guest" ] || die "cannot find the bench scripts at $REPO/guest
           This must run from inside a canable-bench checkout."
 
 for t in qemu-system-x86_64 qemu-img cloud-localds curl python3 ssh-keygen tar; do
@@ -156,24 +156,28 @@ step "payload"
 # repository in a way nobody can see.
 PAY="$B/payload"
 rm -rf "$PAY"; mkdir -p "$PAY/opt/bench" "$PAY/etc/systemd/system" "$PAY/etc/modules-load.d"
-cp "$REPO"/wsl/*.sh "$REPO"/wsl/*.py "$REPO"/wsl/*.java "$PAY/opt/bench/" \
-  || die "could not copy the bench scripts out of $REPO/wsl"
+cp "$REPO"/guest/*.sh "$REPO"/guest/*.py "$REPO"/guest/*.java "$PAY/opt/bench/" \
+  || die "could not copy the bench scripts out of $REPO/guest"
 sed -i 's/\r$//' "$PAY"/opt/bench/*.sh "$PAY"/opt/bench/*.py "$PAY"/opt/bench/*.java
 chmod +x "$PAY"/opt/bench/*.sh "$PAY"/opt/bench/benchd.py
-for need in bench-up.sh stage.sh run-robot.sh setup.sh benchd.py BenchDS.java TunerServer.java; do
+# Every file the guest is ever asked for by name, listed rather than trusted to
+# the glob above: a rename in the checkout that nobody carried through to here
+# would otherwise produce an image that boots, serves benchd, and fails the
+# first session with a message about a missing script.
+for need in bench-up.sh natives.sh stage.sh run-robot.sh benchd.py \
+            BenchDS.java TunerServer.java; do
   [ -s "$PAY/opt/bench/$need" ] || die "the payload is missing $need"
 done
 echo frc > "$PAY/opt/bench/BENCH_USER"
 
-# The modules the bench needs, loaded at boot rather than by bench-up.sh. In WSL
-# they have to be installed and coaxed in every session because the kernel is
-# Microsoft's and changes underneath us; here the kernel is ours and ships them,
-# so this is one line instead of a hundred.
+# The modules the bench needs, loaded at boot rather than by bench-up.sh. This is
+# the whole of what used to be a hundred lines of module handling: the kernel is
+# ours, it does not change underneath us, and linux-modules-extra below ships
+# every driver the bench asks for.
 cat > "$PAY/etc/modules-load.d/bench-can.conf" <<'EOF'
 can
 can_raw
 slcan
-vcan
 EOF
 
 cat > "$PAY/etc/systemd/system/benchd.service" <<'EOF'
@@ -188,9 +192,9 @@ Type=simple
 ExecStart=/usr/bin/python3 /opt/bench/benchd.py --port 5808 --bind 0.0.0.0
 Restart=always
 RestartSec=2
-# Root, because bench-up.sh configures a network interface and setup.sh writes
-# under /opt/bench. It drops to the bench user with sudo for staging and for the
-# robot itself, exactly as run-bench.ps1 does on the WSL backend.
+# Root, because bench-up.sh configures a network interface. It drops to the bench
+# user with sudo for staging and for the robot itself, so nothing the student's
+# code can reach ever runs privileged.
 User=root
 StandardOutput=journal
 StandardError=journal
@@ -278,25 +282,19 @@ runcmd:
   # An explicit list, NOT a {a,b,c} brace expansion. cloud-init runs these with
   # /bin/sh, which on Ubuntu is dash, and dash does not do brace expansion - it
   # would create one directory with a literal brace in its name and leave every
-  # real one missing. That cost a debugging cycle: bench-up.sh's first act is to
-  # check for /opt/bench/modules, so the whole image came out looking fine and
-  # then refused every session with "run setup first".
-  #
-  # An EMPTY modules directory is the right state here, not an oversight.
-  # bench-up.sh treats it as "this kernel ships its own CAN drivers, nothing to
-  # install", which is exactly true of this guest: linux-modules-extra above
-  # supplies slcan and vcan. The WSL backend has to build them because the kernel
-  # there is Microsoft's; here the kernel is ours.
-  - [ sh, -c, "mkdir -p /opt/bench/modules /opt/bench/hwlib /opt/bench/hwnative /opt/bench/deps /opt/bench/jni /opt/bench/run /opt/bench/project /opt/bench/incoming && chown -R frc:frc /opt/bench" ]
+  # real one missing. That cost a debugging cycle once: the whole image came out
+  # looking fine and then refused every session over a directory that was never
+  # created.
+  - [ sh, -c, "mkdir -p /opt/bench/hwlib /opt/bench/hwnative /opt/bench/deps /opt/bench/jni /opt/bench/run /opt/bench/project /opt/bench/incoming && chown -R frc:frc /opt/bench" ]
   - [ sh, -c, "readlink -f /usr/bin/javac | sed 's|/bin/javac||' > /opt/bench/JAVA_HOME" ]
   - [ sh, -c, "echo JAVA_HOME=\$(cat /opt/bench/JAVA_HOME); \$(cat /opt/bench/JAVA_HOME)/bin/java -version" ]
 
-  # slcan and vcan are NOT in the Ubuntu cloud kernel's base module package.
-  # linux-modules-extra is where they live, and without it the CAN interface
+  # slcan is NOT in the Ubuntu cloud kernel's base module package.
+  # linux-modules-extra is where it lives, and without it the CAN interface
   # cannot come up at all - which is the single finding that most shapes this
   # image. The kernel version is only knowable from inside, hence \$(uname -r).
   - [ sh, -c, "DEBIAN_FRONTEND=noninteractive apt-get install -y linux-modules-extra-\$(uname -r)" ]
-  - [ sh, -c, "depmod -a && modprobe slcan && modprobe vcan && modprobe can_raw && echo BENCH_CAN_MODULES_OK" ]
+  - [ sh, -c, "depmod -a && modprobe slcan && modprobe can_raw && echo BENCH_CAN_MODULES_OK" ]
 
   # systemd starts a login getty on every console it finds, and one of this
   # guest's consoles is the CANable. A getty there would type its login banner
@@ -327,7 +325,7 @@ runcmd:
 
   # The last line the console gets. The build reads it back as the difference
   # between "the guest powered off" and "the guest finished".
-  - [ sh, -c, "test -x /opt/bench/run-robot.sh && test -s /opt/bench/BenchDS.java && test -s /opt/bench/benchd.py && test -d /opt/bench/modules && test -d /opt/bench/incoming && echo BENCH_IMAGE_READY || echo BENCH_IMAGE_INCOMPLETE" ]
+  - [ sh, -c, "test -x /opt/bench/run-robot.sh && test -x /opt/bench/natives.sh && test -s /opt/bench/BenchDS.java && test -s /opt/bench/benchd.py && test -d /opt/bench/incoming && echo BENCH_IMAGE_READY || echo BENCH_IMAGE_INCOMPLETE" ]
 power_state:
   mode: poweroff
   condition: true
@@ -402,9 +400,9 @@ grep -aq BENCH_IMAGE_READY "$CONSOLE.clean" \
           $(grep -aE 'BENCH_IMAGE_INCOMPLETE|Failed|error|E: ' "$CONSOLE.clean" | tail -8)
           Full console: $CONSOLE"
 grep -aq BENCH_CAN_MODULES_OK "$CONSOLE.clean" \
-  || die "slcan/vcan did not load in the guest.
-          linux-modules-extra is what supplies them; check the apt output in
-          $CONSOLE. An image without them cannot bring a CAN interface up at all."
+  || die "slcan did not load in the guest.
+          linux-modules-extra is what supplies it; check the apt output in
+          $CONSOLE. An image without it cannot bring a CAN interface up at all."
 JAVA_LINE="$(grep -am1 'openjdk version' "$CONSOLE.clean" | tr -s ' ')"
 [ -n "$JAVA_LINE" ] || die "no JDK reported in the guest - openjdk-25-jdk-headless did not install"
 ok "BENCH_IMAGE_READY, CAN modules loaded"

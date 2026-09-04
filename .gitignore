@@ -1,24 +1,20 @@
-# The bench keeps no build output of its own - everything it produces lives in
-# WSL under /opt/bench. These are only ever local scratch.
+# The bench keeps no build output of its own - everything it produces lives in the
+# guest under /opt/bench. These are only ever local scratch.
 *.log
 *.tmp
 
-# prebuilt/<kernel>/*.ko is deliberately NOT ignored. Those stripped modules are
-# the whole reason a second machine with the same WSL kernel skips a 20-30 minute
-# kernel build, so they belong in the repository.
-
-# Left behind if padd.py is ever byte-compiled locally. Never wanted in the repo.
+# Left behind if benchd.py is ever byte-compiled locally. Never wanted in the repo.
 __pycache__/
 
 # Release build output: the payload zip, the stamped source, and the exe itself.
 # Rebuilt from any checkout by tools/build-release.ps1, so it is never committed.
 dist/
 
-# The school-computer edition's two large assets and the things a running VM
-# leaves beside them. None of this can live in git: the guest image is ~800 MB,
-# the trimmed QEMU ~123 MB, and the overlay grows to whatever the guest writes.
-# Both are built by vm/build-image.sh and vm/trim-qemu.sh and published as
-# release assets, verified by SHA-256 on the way in.
+# The two large release assets and the things a running VM leaves beside them.
+# None of this can live in git: the guest image is ~800 MB, the trimmed QEMU
+# ~123 MB, and the overlay grows to whatever the guest writes. Both are built by
+# vm/build-image.sh and vm/trim-qemu.sh and published as release assets, verified
+# by SHA-256 on the way in.
 vm/qemu/
 vm/*.qcow2
 vm/*.log

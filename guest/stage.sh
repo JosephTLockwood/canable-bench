@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stages what the bench needs to LAUNCH, without building anything here.
 #
-#   stage.sh <repo-path-in-wsl> <jar-path-in-wsl|->
+#   stage.sh <project-dir> <jar-path|->
 #
 # Students build on Windows, in their normal workflow. This script takes the jar
 # they just built and puts it where run-robot.sh expects it. It does NOT copy
@@ -15,7 +15,7 @@
 # `extractReleaseNative` task runs there with no src/ present and drops the 46
 # Linux .so files we need. That runs only when those declaring files change.
 #
-# Pass "-" as the jar to refresh natives only (setup.ps1 does this).
+# Pass "-" as the jar to refresh natives only.
 set -u
 
 BENCH=/opt/bench
@@ -23,16 +23,17 @@ DEPS="$BENCH/deps"          # source-less gradle project, ONLY for native extrac
 JNI="$BENCH/jni"            # pristine linux natives. NOTHING may write here but us.
 RUN="$BENCH/run"            # the jar we launch
 
-REPO="${1:?usage: stage.sh <repo-in-wsl> <jar-in-wsl|->}"
-JARSRC="${2:?usage: stage.sh <repo-in-wsl> <jar-in-wsl|->}"
+REPO="${1:?usage: stage.sh <project-dir> <jar-path|->}"
+JARSRC="${2:?usage: stage.sh <project-dir> <jar-path|->}"
 
 ok()   { echo "   [ok]   $*"; }
 info() { echo "   $*"; }
 warn() { echo "   [warn] $*"; }
 die()  { echo "" >&2; echo "   [FAIL] $*" >&2; exit 1; }
 
-[ -d "$REPO" ] || die "repo not visible from WSL at $REPO
-          Is the drive mounted? Try: ls /mnt/c"
+[ -d "$REPO" ] || die "no project tree at $REPO
+          benchd writes it there as the launcher pushes the files across, so an
+          empty one means the push did not happen or did not finish."
 
 # Earlier versions rsynced the whole repo to /opt/bench/stage3 and built it here.
 # That copy is dead now, and leaving it is worse than untidy: someone will
@@ -59,7 +60,7 @@ FINGERPRINT_PATHS="build.gradle settings.gradle gradle.properties vendordeps gra
 
 fingerprint_of() {
   # Hash the bytes Gradle will actually read, computed HERE - never half on
-  # Windows and half on Linux, which is how "the hashes never match" bugs start.
+  # Windows and half in here, which is how "the hashes never match" bugs start.
   # -print0/-0 so a path with a space cannot silently drop a file from the hash.
   ( cd "$1" 2>/dev/null || exit 1
     find $FINGERPRINT_PATHS -type f -print0 2>/dev/null \
@@ -106,14 +107,21 @@ WANT="$(fingerprint_of "$DEPS")"
 FPFILES="$( cd "$DEPS" && find $FINGERPRINT_PATHS -type f 2>/dev/null | wc -l )"
 [ "${FPFILES:-0}" -ge 3 ] || die "only ${FPFILES:-0} build file(s) found in $DEPS.
           The mirror from $REPO did not populate, and a fingerprint over nothing
-          would compare equal on every future run. Re-run setup.ps1"
+          would compare equal on every future run. The launcher pushes these
+          files before it stages, so this means that push did not land."
 HAVE="$(cat "$JNI/FINGERPRINT" 2>/dev/null || true)"
 
-# Everything run-robot.sh reaches for by name. If the extraction ever half-lands,
-# this is what catches it - a missing halsim extension or a missing pristine sim
-# library must stop the session, not surface later as a mystery.
+# Everything a session reaches for by name. If the extraction ever half-lands,
+# this is what catches it - a missing library must stop the session, not surface
+# later as a mystery.
+#
+# The two halsim extensions used to be on this list and no longer are, because
+# nothing loads them: libhalsim_gui draws the Simulation GUI, which needs a
+# display this guest does not have, and libhalsim_ds_socket is a stub in this
+# alpha. See the long note in run-robot.sh. The count floor below is what covers
+# a partial extraction now.
 REQUIRED="libCTRE_Phoenix6_Sim.so libCTRE_PhoenixTools_Sim.so libwpiHal.so
-          libwpiHaljni.so libhalsim_gui.so libhalsim_ds_socket.so"
+          libwpiHaljni.so"
 
 natives_complete() {
   local m
@@ -142,27 +150,32 @@ if [ "$NEED" = "1" ]; then
   echo ""
   echo "== refreshing linux natives (only happens when dependencies change)"
   JH="$(cat "$BENCH/JAVA_HOME" 2>/dev/null || true)"
-  [ -x "${JH:-}/bin/java" ] || die "no JDK recorded at $BENCH/JAVA_HOME - re-run setup.ps1"
+  [ -x "${JH:-}/bin/java" ] || die "no JDK recorded at $BENCH/JAVA_HOME.
+          The guest image writes that file and installs the JDK it names, so this
+          guest's disk is damaged:  vm\\start-vm.ps1 -Reset"
 
   # Clear the stamp FIRST. If the extraction below dies, or the machine loses
   # power midway, the next run must see "no fingerprint" and redo it - never
   # inherit a stamp that describes libraries which are now a mix of two versions.
   rm -f "$JNI/FINGERPRINT"
 
-  # --no-daemon deliberately: this runs rarely, and a lingering WSL Gradle daemon
-  # holding ~1 GB for the rest of the session buys nothing.
+  # --no-daemon deliberately: this runs rarely, and a lingering Gradle daemon
+  # holding ~1 GB of a 3 GB guest for the rest of the session buys nothing.
   ( cd "$DEPS" && JAVA_HOME="$JH" ./gradlew extractReleaseNative --no-daemon -q \
       -Dorg.gradle.java.home="$JH" ) \
     || die "gradle could not extract the linux natives.
           Usually no network on first run, or a vendordep version that does not exist.
-          Try again, then re-run setup.ps1"
+          The guest reaches the network through QEMU's NAT, so a proxy that
+          intercepts TLS stops it here. Try again; if it keeps failing, look at
+          whether this machine can reach services.gradle.org at all."
 
   SRC="$DEPS/build/jni/release"
   [ -d "$SRC" ] || die "gradle reported success but produced no $SRC"
   rsync -a --delete "$SRC/" "$JNI/" || die "could not sync natives into $JNI"
 
   natives_complete || die "native extraction is incomplete - refusing to leave a
-          half-populated $JNI behind. Delete it and re-run setup.ps1."
+          half-populated $JNI behind. Throw the guest disk away and let the
+          next run extract them again:  vm\\start-vm.ps1 -Reset"
 
   # Stamp LAST, once the libraries are confirmed on disk. This file is the only
   # thing later runs trust, so it must never describe a partial extraction.

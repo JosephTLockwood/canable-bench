@@ -186,8 +186,7 @@ public final class BenchDS {
    *  every read against it - so a pad that is unplugged and then un-declared would
    *  make the robot's `new Gamepad(0)` report itself disconnected and its buttons
    *  false, rather than centred. Centred is the honest reading for a pad that has
-   *  gone: the same choice padd.py makes when it creates every virtual device up
-   *  front and neutralises rather than destroys. */
+   *  gone: declare once, then neutralise rather than un-declare. */
   private static final boolean[] declared = new boolean[STICKS];
 
   private static final Ring log = new Ring(LOG_LINES);
@@ -406,8 +405,9 @@ public final class BenchDS {
 
       // Joysticks first, then the control word, then one notify for both. A frame
       // older than the heartbeat timeout is not stale data to be re-sent, it is a
-      // pad nobody is holding: centre everything instead. That is padd.py's
-      // neutral-on-disconnect guarantee, moved to where the disconnect now happens.
+      // pad nobody is holding: centre everything instead. A link that simply
+      // stopped would leave the last axis values latched, and one of those axes
+      // is a trigger bound to six volts.
       if (beatAlive) {
         applyPads(pads);
       } else {
@@ -518,8 +518,7 @@ public final class BenchDS {
    * Unconditional over all six on the neutraliseAll() path, and per-stick with no
    * early return here, because this is the safety operation the whole daemon turns
    * on and a loop that stops at the first failure would leave the pads after it
-   * holding whatever they last sent. padd.py makes the same point at length about
-   * why its neutral_all() catches per device.
+   * holding whatever they last sent.
    */
   private static void neutralise(int stick) {
     for (int a = 0; a < AXES; a++) {
@@ -553,14 +552,18 @@ public final class BenchDS {
     // reachable from a network.
     //
     // BENCH_WEBDS_BIND exists because "loopback" does not mean the same thing on
-    // both backends. Under WSL, Windows reaches this through WSL2's localhost
-    // relay, which happily forwards to a listener on the distro's own 127.0.0.1.
-    // Under QEMU there is no relay: `hostfwd=tcp:127.0.0.1:5809-:5809` forwards to
-    // the GUEST'S OWN address (slirp's 10.0.2.15), and nothing outside the guest
-    // can address its loopback at all - so there the bind has to be the wildcard.
-    // That is not a weakening: the guest's only network is a private slirp NAT
-    // that exists inside the QEMU process, so a wildcard bind there is reachable
-    // from strictly less than a loopback bind is here.
+    // this bench's own guest and something else. In the guest the answer is the
+    // wildcard, and that is NOT a weakening: `hostfwd=tcp:127.0.0.1:5809-:5809`
+    // forwards to the GUEST'S OWN address (slirp's 10.0.2.15), nothing outside the
+    // guest can address its loopback at all, and the only network it has is a
+    // private NAT living inside one QEMU process on one machine. A wildcard bind
+    // there is reachable from strictly less than a loopback bind on the host.
+    //
+    // Loopback stays the DEFAULT because of the other place this can run: a team
+    // that cannot get the installer past their school's policy can put the whole
+    // bench on one Linux box and browse to it, and there the wildcard means an
+    // unauthenticated Enable button on the network. See the fallback section in
+    // SETUP.md - that is a decision to make deliberately, not to inherit.
     final String bind = System.getenv("BENCH_WEBDS_BIND");
     final InetSocketAddress addr =
         (bind == null || bind.isEmpty() || "127.0.0.1".equals(bind) || "loopback".equals(bind))
@@ -1312,8 +1315,7 @@ const POV_UP = 1, POV_RIGHT = 2, POV_DOWN = 4, POV_LEFT = 8;
 
 // Which Joystick[] each pad drives. Defaults to the browser's own slot, which is
 // stable for the life of a connection and is not reused while a pad still holds
-// it - so unplugging the pad on Joystick[0] leaves Joystick[1] where it was,
-// which is the property padd.py's "INDEX N IS XINPUT SLOT N" was protecting.
+// it - so unplugging the pad on Joystick[0] leaves Joystick[1] where it was.
 // It is NOT the XInput slot: no browser exposes that, so where the two disagree
 // this dropdown is how you say which you meant.
 const slotOf = {};
