@@ -24,7 +24,15 @@
 # purpose: giving the guest a remote shell would be a much larger attack surface
 # and a licence to stop thinking about what each step actually needs.
 
-$script:Bench = $null
+# NOT $script:Bench, and the name matters. This file is DOT-SOURCED, so its
+# script scope IS the launcher's script scope - and run-bench.ps1 keeps the
+# bench's install directory in $Bench. Sharing the name meant the dot-source
+# itself silently overwrote that path with $null, and the first thing to touch
+# it afterwards failed with "Cannot bind argument to parameter 'Path' because
+# it is an empty string" - a message about Join-Path, forty lines from the
+# assignment that caused it. Anything this file puts in its own scope has to be
+# prefixed, which is what BenchProjectFiles and BenchProjectDirs already do.
+$script:Benchd = $null
 
 # ---------------------------------------------------------------- plumbing ---
 
@@ -49,7 +57,7 @@ function Invoke-BenchHttp {
     [string]$InFile = '',
     [int]$TimeoutSec = 120
   )
-  $uri = "http://127.0.0.1:$($script:Bench.Port)$Path"
+  $uri = "http://127.0.0.1:$($script:Benchd.Port)$Path"
   for ($try = 1; $try -le 3; $try++) {
     try {
       if ($InFile) {
@@ -72,7 +80,7 @@ function Invoke-BenchHttp {
       $reusable = ($ex.Status -eq [System.Net.WebExceptionStatus]::KeepAliveFailure -or
                    $ex.Status -eq [System.Net.WebExceptionStatus]::ConnectionClosed)
       if (-not $reusable -or $try -eq 3) {
-        throw "cannot reach the bench on 127.0.0.1:$($script:Bench.Port)$Path - $($ex.Message)"
+        throw "cannot reach the bench on 127.0.0.1:$($script:Benchd.Port)$Path - $($ex.Message)"
       }
       Start-Sleep -Milliseconds 250
     }
@@ -205,7 +213,7 @@ function Initialize-Bench {
   if (-not (Test-Path -LiteralPath $starter)) {
     throw "no vm\start-vm.ps1 at $vmDir - this bench is missing its guest launcher."
   }
-  $script:Bench = [pscustomobject]@{
+  $script:Benchd = [pscustomobject]@{
     Dir       = $vmDir
     Port      = $Port
     WebDSPort = $WebDSPort
@@ -426,6 +434,6 @@ function Invoke-BenchSmoke {
 
 function Stop-BenchSession {
   <# End whatever is running, without touching the guest or the relay. #>
-  if (-not $script:Bench) { return }
+  if (-not $script:Benchd) { return }
   try { Invoke-BenchHttp -Path '/stop' -Method Post -TimeoutSec 30 | Out-Null } catch { }
 }
