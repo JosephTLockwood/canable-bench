@@ -29,6 +29,7 @@
     -ArmMinutes <n>    how long -TunerOnly stays armed (default 30, 0 = no limit)
     -WebDS             Enable, OpMode and gamepads in a browser instead of the GUI
     -WebDSPort <n>     which port to serve it on (default 5809)
+    -Backend vm        run the bench in a QEMU guest: no WSL, no admin (see below)
     -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
     -BusName <name>    force an interface name
@@ -70,6 +71,23 @@
   the school-computer edition where the bench runs inside an emulated Linux with
   no display. It works just as well here.
 
+  -Backend chooses which Linux this reaches. 'wsl' is the distribution setup.ps1
+  installed, and is faster in every way that matters. 'vm' runs the same bench
+  inside a Linux guest under QEMU, in pure software emulation - no WSL, no
+  Hyper-V, no administrator - which is the only way it can work on a locked school
+  PC. The default, 'auto', picks wsl when that distribution is present and vm when
+  it is not, because on a machine with no wsl.exe that is not a preference but the
+  only answer.
+
+  Everything below the backend line is written once and runs on both. The verbs
+  live in lib\Backend.ps1 and there is deliberately no "run this shell command"
+  among them: the VM's only door is a TCP port, and every step a session takes is
+  something the guest daemon already knows how to do.
+
+  On the VM backend the adapter never leaves Windows - it stays a COM port and its
+  bytes are relayed into the guest - so there is no usbipd, no driver and no admin
+  prompt anywhere in the session.
+
   Ctrl-C stops the robot. Tuner X connects to 127.0.0.1 while it runs.
   Run setup.ps1 once first.
 #>
@@ -78,6 +96,27 @@ param(
   # The robot project to build and run. Defaults to the current directory.
   [string]$Project  = '',
   [string]$Distro   = 'Ubuntu-24.04',
+  # Which Linux this bench reaches.
+  #
+  #   wsl   the distribution setup.ps1 installed. Fast, and needs WSL2, which
+  #         needs an administrator once.
+  #   vm    a Linux guest under QEMU, in pure software emulation. No WSL, no
+  #         Hyper-V, no administrator - the school-computer edition.
+  #   auto  wsl if that distribution is here, vm otherwise. On a school PC there
+  #         is no wsl.exe at all, so auto is not a preference, it is the answer.
+  #
+  # Everything below this line is written once and runs on both. The verbs live
+  # in lib\Backend.ps1; nothing in this file runs a shell in Linux directly.
+  [ValidateSet('auto', 'wsl', 'vm')]
+  [string]$Backend = 'auto',
+  # -Backend vm only. The guest's control port, and how hard QEMU is allowed to
+  # try: 'auto' asks for WHPX and falls back to the emulator, 'tcg' forces the
+  # emulator that always works. WHPX needs a Windows feature that needs an
+  # administrator, so it is a free upgrade where somebody has already enabled it
+  # and never something to depend on.
+  [int]$BenchdPort = 5808,
+  [ValidateSet('auto', 'tcg', 'whpx')]
+  [string]$Accel = 'auto',
   # 'auto' reads the bus name out of your own source. Override only if you know
   # you need to.
   [string]$BusName  = 'auto',
@@ -161,10 +200,21 @@ $Bench = $PSScriptRoot
 function Say  ($m) { Write-Host "   $m" }
 function Ok   ($m) { Write-Host "   [ok]   $m" -ForegroundColor Green }
 function Warn ($m) { Write-Host "   [warn] $m" -ForegroundColor Yellow }
-function Fail ($m) { Write-Host "   [FAIL] $m" -ForegroundColor Red; exit 1 }
+function Fail ($m) {
+  Write-Host "   [FAIL] $m" -ForegroundColor Red
+  # Every exit through here has to take the backend's own processes with it, and
+  # the CAN relay is the one that matters: it holds the CANable's COM port, so a
+  # leaked one stops the NEXT session from starting a relay at all. This used to
+  # leak on every Fail after the backend came up, and the symptom was the next run
+  # reporting "the CAN relay stopped immediately" - true, and about the wrong
+  # relay. Guarded because Fail is defined before lib\Backend.ps1 is loaded.
+  if (Get-Command Stop-BenchBackend -ErrorAction SilentlyContinue) { Stop-BenchBackend }
+  exit 1
+}
 function Head ($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
 
 . (Join-Path $Bench 'lib\Usb.ps1')
+. (Join-Path $Bench 'lib\Backend.ps1')
 
 # Said here, before anything is attached or brought up, because both of these are
 # a person asking for two different runs at once and neither has a sensible
@@ -301,61 +351,145 @@ function Get-ProjectBusStrings([string]$repo) {
   return @{ All = @($groups | ForEach-Object { $_.Name }); Usable = $usable }
 }
 
-# ------------------------------------------------------------ keep alive ----
-Head "starting $Distro"
-# usbipd refuses to attach to a stopped distro, so something must hold it open.
-# Reuse an existing keepalive rather than stacking one per invocation.
-if (-not (Assert-BenchKeepalive $Distro)) {
-  Warn "could not start the WSL keepalive - if 'usbipd attach' fails below, that is why"
+# ---------------------------------------------------------------- backend ---
+Head "backend"
+try {
+  Initialize-Bench -Backend $Backend -Distro $Distro -BenchDir $Bench `
+                   -BenchdPort $BenchdPort -WebDSPort $WebDSPort -Accel $Accel
+} catch {
+  Fail $_.Exception.Message
 }
-# -contains 'yes', not just "is the output non-empty". When the distro does not
-# exist, wsl.exe prints its own error text and that text is perfectly truthy - so
-# the loose form reported "[ok] running" for a distro that was never there, and
-# the first real symptom arrived several steps later.
-if (@(wsl.exe -d $Distro -u root -- bash -c "test -d /opt/bench && echo yes") -notcontains 'yes') {
-  Fail "no /opt/bench in '$Distro' - the distro is missing, or setup never ran.`n          Check:  wsl -l -v`n          Then:   $Bench\setup.ps1"
+$Backend = Get-BenchBackendName
+if ($Backend -eq 'wsl') {
+  Ok "WSL, distribution '$Distro'"
+} else {
+  Ok "QEMU guest, reached on 127.0.0.1:$BenchdPort - no WSL, no admin"
 }
-Ok "running"
+
+# The VM has no display, so there is no Simulation GUI to open and no Enable in
+# one. The web driver station is not a fallback there, it IS the driver station -
+# so asking for a normal launch on this backend means asking for -WebDS, and the
+# kindest thing is to say so once rather than open a window that never appears.
+if ($Backend -eq 'vm' -and -not $WebDS -and -not $TunerOnly -and -not $SmokeTest) {
+  if ($NoGui) {
+    Fail "-NoGui on the VM backend is a run with no Enable anywhere and no window
+          either, which is every disadvantage of both. Use -WebDS, or -SmokeTest
+          if you meant to verify the rig."
+  }
+  Say "no Simulation GUI in a headless guest - using the web driver station"
+  $WebDS = $true
+}
+
+# Said once, here, where -WebDS is finally decided - it can be set by the backend
+# a few lines above as well as on the command line. -NoController takes away the
+# bridge and the virtual pads, and in this mode there are neither: the page reads
+# the pad itself with the browser's Gamepad API. So the flag is not being ignored
+# for want of trying; there is nothing in this mode for it to switch off.
+if ($NoController -and $WebDS) {
+  Warn "-NoController does nothing with the web driver station: the page reads"
+  Say  "gamepads in the browser, so there is no bridge and no virtual pad to skip."
+  Say  "Unplug the controller, or do not press anything on it."
+}
+
+if ($Backend -eq 'wsl') {
+  # ---------------------------------------------------------- keep alive ----
+  Head "starting $Distro"
+  # usbipd refuses to attach to a stopped distro, so something must hold it open.
+  # Reuse an existing keepalive rather than stacking one per invocation.
+  if (-not (Assert-BenchKeepalive $Distro)) {
+    Warn "could not start the WSL keepalive - if 'usbipd attach' fails below, that is why"
+  }
+  if (-not (Test-BenchInstalled)) {
+    Fail "no /opt/bench in '$Distro' - the distro is missing, or setup never ran.`n          Check:  wsl -l -v`n          Then:   $Bench\setup.ps1"
+  }
+  Ok "running"
+}
 
 # ------------------------------------------------------------ CAN adapter ---
-Head "CAN adapter"
-$can = Get-BenchCanAdapter
-if (-not $can) { Fail "no CANable found. Is it plugged in? (usbipd state)" }
+# Only the WSL backend hands the adapter over. In the VM it never leaves Windows:
+# it stays a COM port on the in-box usbser driver and can-relay.ps1 copies its
+# bytes into the guest's virtio console - which is the entire reason that edition
+# needs no driver, no usbipd, and no administrator prompt. Initialize-Bench has
+# already started that relay and refused to continue if it could not.
+if ($Backend -eq 'wsl') {
+  Head "CAN adapter"
+  # The other backend's relay holds the adapter's COM port for as long as its VM
+  # lives, and usbipd cannot claim a device somebody else has open. Said here
+  # rather than left to surface as a puzzling attach failure - and it names the
+  # one command that fixes it, which also happens to be the right thing to do
+  # when you have finished with the VM.
+  foreach ($p in @(Get-Process powershell -ErrorAction SilentlyContinue)) {
+    if ($p.Id -eq $PID) { continue }
+    $cl = ''
+    try { $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch { }
+    if ($cl -match 'can-relay\.ps1') {
+      Fail "the VM backend's CAN relay is running (pid $($p.Id)) and holding the
+          adapter's COM port, so WSL cannot be given the device.
 
-if ($can.State -eq 'Attached' -and (Test-BenchDeviceInDistro $can.VidPid $Distro)) {
-  Ok "already attached ($($can.VidPid))"
-} else {
-  if ($can.State -eq 'Attached') {
-    # Stale. Detach so the attach below has something to do; this needs no admin.
-    Warn "usbipd says the adapter is attached, but $Distro cannot see it"
-    Say  "re-attaching (the distro was rebuilt or the VM restarted)"
-    usbipd detach --busid $can.BusId | Out-Null
-    Start-Sleep -Seconds 2
-    $can = Get-BenchCanAdapter
-    if (-not $can) { Fail "the adapter disappeared while detaching it" }
+          Stop the VM, which stops the relay with it:
+            $Bench\vm\start-vm.ps1 -Stop
+          then run this again. Or stay on that backend:  -Backend vm"
+    }
   }
-  if ($can.State -eq 'NotShared') {
-    Say "binding (admin prompt)"
-    $rc = Invoke-BenchElevated -FilePath 'usbipd' -ArgList @('bind', '--busid', $can.BusId)
-    if ($null -eq $rc) { Fail "the administrator prompt was declined - the adapter cannot be shared with WSL without it." }
-    if ($rc -ne 0)     { Fail "usbipd bind failed (exit $rc)" }
-  }
-  # `--wsl $Distro`, not a bare `--wsl`. The distribution is an optional VALUE of
-  # --wsl (there is no --distribution option; usbipd 5.1 spells it
-  # `-w, --wsl <[DISTRIBUTION]>`). Omitting it picks whichever v2 distro happens to
-  # be running, which is harmless in practice - all WSL2 distros share one VM and
-  # one devtmpfs - but every other call here pins $Distro and this one should too.
-  #
-  # No `2>&1` on a native exe. Under $ErrorActionPreference='Stop', PowerShell 5.1
-  # wraps each stderr line in a NativeCommandError and promotes it to a TERMINATING
-  # error - so merging usbipd's stderr would abort this script with a .NET stack
-  # trace the moment usbipd said anything at all on stderr.
-  usbipd attach --wsl $Distro --busid $can.BusId |
-    ForEach-Object { if ($_ -notmatch 'info:') { Say $_ } }
-  Start-Sleep -Seconds 3
   $can = Get-BenchCanAdapter
-  if (-not $can -or $can.State -ne 'Attached') { Fail "attach failed. Try unplugging and replugging the adapter." }
-  Ok "attached ($($can.VidPid))"
+  if (-not $can) { Fail "no CANable found. Is it plugged in? (usbipd state)" }
+
+  if ($can.State -eq 'Attached' -and (Test-BenchDeviceInDistro $can.VidPid $Distro)) {
+    Ok "already attached ($($can.VidPid))"
+  } else {
+    if ($can.State -eq 'Attached') {
+      # Stale. Detach so the attach below has something to do; this needs no admin.
+      Warn "usbipd says the adapter is attached, but $Distro cannot see it"
+      Say  "re-attaching (the distro was rebuilt or the VM restarted)"
+      usbipd detach --busid $can.BusId | Out-Null
+      Start-Sleep -Seconds 2
+      $can = Get-BenchCanAdapter
+      if (-not $can) { Fail "the adapter disappeared while detaching it" }
+    }
+    if ($can.State -eq 'NotShared') {
+      Say "binding (admin prompt)"
+      $rc = Invoke-BenchElevated -FilePath 'usbipd' -ArgList @('bind', '--busid', $can.BusId)
+      if ($null -eq $rc) { Fail "the administrator prompt was declined - the adapter cannot be shared with WSL without it." }
+      if ($rc -ne 0)     { Fail "usbipd bind failed (exit $rc)" }
+    }
+    # `--wsl $Distro`, not a bare `--wsl`. The distribution is an optional VALUE of
+    # --wsl (there is no --distribution option; usbipd 5.1 spells it
+    # `-w, --wsl <[DISTRIBUTION]>`). Omitting it picks whichever v2 distro happens to
+    # be running, which is harmless in practice - all WSL2 distros share one VM and
+    # one devtmpfs - but every other call here pins $Distro and this one should too.
+    #
+    # usbipd writes chatter to STDERR - "info: Selecting a specific distribution is
+    # no longer required", and three more like it - on a completely successful
+    # attach. Under $ErrorActionPreference='Stop', PowerShell 5.1 wraps each of
+    # those lines in a NativeCommandError and promotes it to a TERMINATING error, so
+    # a working attach aborts this script with a .NET stack trace naming a line that
+    # did nothing wrong.
+    #
+    # Leaving the stderr alone does not help: it surfaces the moment anything
+    # upstream merges the streams, which is what happens the first time somebody
+    # runs this with `2>&1` to capture a transcript. The only reliable fix is to
+    # stop treating this one native command's stderr as an error at all - so the
+    # preference is lowered around it, and restored in a `finally` so nothing
+    # further down inherits a script that no longer stops on failure.
+    $eapWas = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $attachOut = usbipd attach --wsl $Distro --busid $can.BusId 2>&1
+    } finally {
+      $ErrorActionPreference = $eapWas
+    }
+    foreach ($line in @($attachOut)) {
+      # Stringified, because with the streams merged these are ErrorRecords rather
+      # than strings and -notmatch on an ErrorRecord tests its ToString() anyway -
+      # being explicit is one less thing that depends on that.
+      $text = "$line"
+      if ($text -and $text -notmatch 'info:') { Say $text }
+    }
+    Start-Sleep -Seconds 3
+    $can = Get-BenchCanAdapter
+    if (-not $can -or $can.State -ne 'Attached') { Fail "attach failed. Try unplugging and replugging the adapter." }
+    Ok "attached ($($can.VidPid))"
+  }
 }
 
 # ------------------------------------------------------------- controller ---
@@ -437,15 +571,10 @@ if ($scan.All -cnotcontains $BusName) {
 # This is the ONLY step that runs as root (kernel modules, ip link). It repairs
 # /opt/bench ownership on the way out, so the non-root steps below can write.
 Head "bringing up $BusName"
-# Two independent paths now that the bench is its own project: where the harness
-# lives, and where the student's robot code lives. Nothing may conflate them.
-$benchRootWsl = ToWslPath $Bench
-$benchWsl     = ToWslPath (Join-Path $Bench 'wsl')
-$repoWsl      = ToWslPath $Project
-# sync-build.sh was retired when the harness stopped copying source into WSL.
-# Delete any copy left over from an older checkout: it still runs, and it would
-# quietly resurrect the hidden source tree this design exists to remove.
-$force = '0'; if ($RefreshNatives) { $force = '1' }
+# The /mnt/c path translation lives in lib\Backend.ps1 now, with the backend that
+# is the only one it means anything to. There is no /mnt/c inside the QEMU guest
+# and there is not meant to be: the project reaches it over a socket, which is the
+# whole reason that edition needs nothing installed.
 # One fresh token per invocation, handed to bench-up.sh and required to match when
 # the bus report is read back further down. It answers "is this report from THIS
 # bring-up" exactly - which is what a timestamp would have answered only fuzzily.
@@ -480,7 +609,12 @@ $RunId = [guid]::NewGuid().ToString('N')
 # XInput -> pad-bridge.ps1 -> TCP -> padd.py -> uinput -> joydev -> GLFW -> the
 # Simulation GUI is replaced by one POST. Nothing to bridge, nothing to create,
 # and no virtual devices left in the distro afterwards.
-$useController = (-not $NoController) -and (-not $TunerOnly) -and (-not $WebDS)
+# The VM backend is out for the same reason -WebDS is, and unconditionally: there
+# is no Simulation GUI in a headless guest to read a joystick, the browser is the
+# only thing that supplies one, and creating uinput devices in there would leave
+# virtual pads that nothing opens. -SmokeTest on that backend would otherwise ask
+# the guest for pads and then tell you nothing would read them.
+$useController = (-not $NoController) -and (-not $TunerOnly) -and (-not $WebDS) -and ($Backend -ne 'vm')
 
 # How many virtual pads bench-up.sh should create - decided HERE, before the
 # bring-up, because bench-up.sh is what creates them and only Windows can see
@@ -510,8 +644,26 @@ if ($useController) {
     if ($padSlots.Count -gt 0) { $padCount = $padSlots[$padSlots.Count - 1] + 1 }
   }
 }
-wsl.exe -d $Distro -u root -- bash -c "rm -f /opt/bench/sync-build.sh && cp '$benchWsl'/*.sh '$benchWsl'/*.py '$benchWsl'/*.java /opt/bench/ && sed -i 's/\r`$//' /opt/bench/*.sh /opt/bench/*.py /opt/bench/*.java && chmod +x /opt/bench/*.sh && BENCH_RUN_ID='$RunId' BENCH_PADS=$padCount /opt/bench/bench-up.sh '$BusName' && BENCH_FORCE_NATIVES=$force PROJECT_WIN='$repoWsl' BENCH_WIN='$benchRootWsl' /opt/bench/setup.sh --natives-only"
-if ($LASTEXITCODE -ne 0) { Fail "bench bring-up failed - see output above" }
+# The harness's own Linux half, refreshed from this checkout on every launch so an
+# edit to wsl/*.sh is live on the next run. A no-op on the VM backend, where they
+# are baked into the image and there is no /mnt/c to copy them from.
+try { Sync-BenchHarness -BenchDir $Bench } catch { Fail $_.Exception.Message }
+
+# The files that DECLARE the build - build.gradle, vendordeps/, the wrapper
+# properties - have to reach the bench before the bring-up, because the CTRE
+# native refresh that follows it reads the Phoenix version out of vendordeps/. The
+# jar cannot come with them: it does not exist yet, since the Windows build has
+# not run. Nothing at all happens here on the WSL backend, which reads the
+# project straight off /mnt/c.
+if ($Backend -eq 'vm') {
+  $pushed = Push-BenchProject -Project $Project
+  Ok "pushed $($pushed.Files) project files ($([math]::Round($pushed.Bytes/1KB)) KB) in $($pushed.Seconds) s"
+}
+
+if (-not (Invoke-BenchBringUp -Bus $BusName -RunId $RunId -Pads $padCount `
+            -ForceNatives:$RefreshNatives -Project $Project -BenchDir $Bench)) {
+  Fail "bench bring-up failed - see output above"
+}
 
 # ------------------------------------------------------- controller bridge --
 # Here, and not earlier, because bench-up.sh has just created the virtual pads:
@@ -681,12 +833,15 @@ if ($jars.Count -gt 1) {
     Fail "cannot tell which one is yours. Delete build\libs and rebuild."
   }
 }
-$jarWsl = ToWslPath $jars[0].FullName
-
 # ------------------------------------------------------------------ stage ---
 Head "staging"
-wsl.exe -d $Distro -- bash -c "BENCH_FORCE_NATIVES=$force /opt/bench/stage.sh '$repoWsl' '$jarWsl'"
-if ($LASTEXITCODE -ne 0) { Fail "staging failed - see output above" }
+if ($Backend -eq 'vm') {
+  $sentJar = Push-BenchJar -Jar $jars[0].FullName
+  Ok "jar pushed ($([math]::Round($sentJar.Bytes/1MB, 2)) MB in $($sentJar.Seconds) s)"
+}
+if (-not (Invoke-BenchStage -Project $Project -Jar $jars[0].FullName -Bus $BusName -RunId $RunId -ForceNatives:$RefreshNatives)) {
+  Fail "staging failed - see output above"
+}
 
 # ------------------------------------------------------------- smoke test ---
 if ($SmokeTest) {
@@ -724,65 +879,53 @@ if ($SmokeTest) {
   # hanging the session. It is not the liveness window and must never become one.
   $stagingAllowance = 90
   $backstop = $window + $stagingAllowance
-  # One name for the stamp file. It is written on the Linux side and read back here
-  # at two more sites, and gluing ".end" on at each of the three would be three
-  # chances for them to disagree.
-  $endStamp = "$log.end"
-  # Both stamps come off /proc/uptime, which is CLOCK_MONOTONIC. `date +%s` was
-  # wrong for this: WSL2 resyncs CLOCK_REALTIME against the host mid-run and it
-  # steps backwards, so a 40 s robot run measured 35 s and a 25 s one measured 22,
-  # putting a healthy rig within a second of being failed for dying early.
-  # Written literally, with no $( ) anywhere in this string: command substitutions
-  # arrive emptied when a string is passed through `wsl.exe -- bash -c`, which
-  # would leave the stamp file empty and the run unverifiable.
-  $runCmd = ('rm -f {0} {1}; NOGUI=1 BENCH_RUN_SECONDS={2} BENCH_CWD=''{3}'' timeout {4} /opt/bench/run-robot.sh > {0} 2>&1; cut -d'' '' -f1 /proc/uptime > {1}; true' -f $log, $endStamp, $window, $repoWsl, $backstop)
   # The stopwatch stays, and it is no longer the gate: it is the only reading in
-  # this measurement taken OUTSIDE the distro. Both stamps come out of files the run
+  # this measurement taken OUTSIDE Linux. Both stamps come out of a log the run
   # itself was supposed to write, and if the far side never executed - the VM
   # terminating under it is the same class of failure the keepalive and
-  # Test-BenchDeviceInDistro exist for - those files still hold the LAST session's
+  # Test-BenchDeviceInDistro exist for - that log still holds the LAST session's
   # numbers, which would certify a pass for a run that never happened. Nothing
-  # inside the distro can notice that. This can.
+  # inside Linux can notice that. This can.
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  wsl.exe -d $Distro -- bash -c $runCmd
-  # Read before anything else can touch it. The far side ends in `; true`, so the
-  # body always reports success and a non-zero code here cannot have come from the
-  # robot - it means the call itself never ran.
-  $runRc = $LASTEXITCODE
+  $started = Invoke-BenchSmoke -Bus $BusName -Cwd $Project -RunSeconds $window -Backstop $backstop -Log $log -RunId $RunId
   $sw.Stop()
   $wall = $sw.Elapsed.TotalSeconds
-  if ($runRc -ne 0) {
-    Fail "FAIL - the smoke run could not be started in '$Distro' (wsl exit $runRc).
-          Nothing ran, so nothing was measured, and the log below is the PREVIOUS
-          run's. Check:  wsl -l -v"
+  if (-not $started) {
+    Fail "FAIL - the smoke run could not be started.
+          Nothing ran, so nothing was measured, and any log below is the PREVIOUS
+          run's. On the WSL backend check:  wsl -l -v
+          On the VM backend check:  vm\start-vm.ps1 -Status"
   }
-  # Read both stamps back the same way the bus report is read: a foreach over the
-  # lines with a regex, never a cast, because wsl.exe can prepend notices of its own
-  # to stdout and a raw cast exception here would replace the whole verdict.
+
+  # ONE fetch of the log, then every question answered by reading the string.
+  #
+  # This used to be six separate `grep` calls inside the distro, each of which had
+  # to work around wsl.exe prepending notices of its own to stdout - a real bug
+  # that could replace a count with a sentence and take the verdict with it. There
+  # is nothing to work around now, and the same code reads a log that came back
+  # over HTTP from a VM.
+  $logText = Get-BenchLogText -WslLog $log
   $launched = $null
-  foreach ($line in @(wsl.exe -d $Distro -- bash -c "grep -m1 'robot launch at' $log 2>/dev/null")) {
-    if ($line -match 'robot launch at (\d+(?:\.\d+)?)') { $launched = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+  if ($logText -match 'robot launch at (\d+(?:\.\d+)?)') {
+    $launched = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
   }
   $ended = $null
-  foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat $endStamp 2>/dev/null")) {
-    if ($line -match '^\s*(\d+(?:\.\d+)?)\s*$') { $ended = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+  if ($logText -match 'robot ended at (\d+(?:\.\d+)?)') {
+    $ended = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
   }
   # 'Could not transmit CAN Frame' is Phoenix's own verdict that the wire is dead:
   # a CAN transmitter needs at least one other node to ACK, so it appears exactly
   # when nothing else is powered on the bus. Shown, not gated on - the pass/fail
   # decision stays with the frame count, which is measured rather than inferred.
-  $out = wsl.exe -d $Distro -- bash -c "grep -E 'CANbus Connected|JNI ABI|hardware natives|jar:|Could not transmit CAN Frame|FAIL' $log 2>/dev/null"
-  if ($out) { $out | ForEach-Object { Say $_ } } else { Warn "no recognisable output in $log" }
-  # wsl.exe can prepend its own notices to stdout, so grep -c's count may not be
-  # the only line. Select the numeric line rather than flattening the array -
-  # a raw cast exception here would replace the one message that tells the user
-  # whether they are on real hardware or the simulator.
-  $real = @(wsl.exe -d $Distro -- bash -c "grep -c 'CANbus Connected: $BusName' $log 2>/dev/null") |
-          Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1
-  $sim  = @(wsl.exe -d $Distro -- bash -c "grep -c 'CANbus Connected: sim' $log 2>/dev/null") |
-          Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1
-  if (-not $real) { $real = '0' }   # [int]$null is 0, but be explicit
-  if (-not $sim)  { $sim  = '0' }
+  $interesting = @($logText -split "`n" |
+    Where-Object { $_ -match 'CANbus Connected|JNI ABI|hardware natives|jar:|Could not transmit CAN Frame|FAIL' })
+  if ($interesting.Count) { $interesting | ForEach-Object { Say $_.TrimEnd() } }
+  else { Warn "no recognisable output in the run log" }
+  # -cmatch, because Linux interface names are case-sensitive and PowerShell's
+  # default comparison is not: a bus called 'CANivore' must not satisfy a check
+  # written for 'canivore'.
+  $real = ([regex]::Matches($logText, [regex]::Escape("CANbus Connected: $BusName"))).Count
+  $sim  = ([regex]::Matches($logText, 'CANbus Connected: sim')).Count
   Write-Host ""
 
   # Checked before the log greps: "it did not stay up" explains everything else,
@@ -893,16 +1036,16 @@ if ($SmokeTest) {
   $devices = ''
   $reportBus = ''
   $reportRun = ''
-  # .Trim() on every text field now, not only on devices=. These lines come back
-  # through wsl.exe, and a stray CR on the end of "canivore" would make the
-  # case-sensitive comparison below fail on a perfectly healthy bench. A gate that
-  # stops a good rig is worse than the failure it was added to catch.
-  foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat /opt/bench/bus-report 2>/dev/null")) {
-    if ($line -match '^frames=(\d+)')  { $frames    = [int]$Matches[1] }
-    if ($line -match '^devices=(.*)$') { $devices   = $Matches[1].Trim() }
-    if ($line -match '^bus=(.*)$')     { $reportBus = $Matches[1].Trim() }
-    if ($line -match '^run=(.*)$')     { $reportRun = $Matches[1].Trim() }
-  }
+  # Every text field is trimmed on the way out of Get-BenchBusReport, because on
+  # the WSL backend these lines come back through wsl.exe and a stray CR on the
+  # end of "canivore" would make the case-sensitive comparison below fail on a
+  # perfectly healthy bench. A gate that stops a good rig is worse than the
+  # failure it was added to catch.
+  $report = Get-BenchBusReport
+  if ($report.ContainsKey('frames') -and $report['frames'] -match '^\d+$') { $frames = [int]$report['frames'] }
+  if ($report.ContainsKey('devices')) { $devices   = $report['devices'] }
+  if ($report.ContainsKey('bus'))     { $reportBus = $report['bus'] }
+  if ($report.ContainsKey('run'))     { $reportRun = $report['run'] }
   if ($null -eq $frames) {
     Fail "FAIL - could not read the bus report from bench-up.sh.
           The natives are fine, but nothing here can tell you whether a device
@@ -962,11 +1105,12 @@ else            { Head "launching robot on real hardware" }
 $launchFrames = $null
 $launchBus = ''
 $launchRun = ''
-foreach ($line in @(wsl.exe -d $Distro -- bash -c "cat /opt/bench/bus-report 2>/dev/null")) {
-  if ($line -match '^frames=(\d+)') { $launchFrames = [int]$Matches[1] }
-  if ($line -match '^bus=(.*)$')    { $launchBus    = $Matches[1].Trim() }
-  if ($line -match '^run=(.*)$')    { $launchRun    = $Matches[1].Trim() }
+$launchReport = Get-BenchBusReport
+if ($launchReport.ContainsKey('frames') -and $launchReport['frames'] -match '^\d+$') {
+  $launchFrames = [int]$launchReport['frames']
 }
+if ($launchReport.ContainsKey('bus')) { $launchBus = $launchReport['bus'] }
+if ($launchReport.ContainsKey('run')) { $launchRun = $launchReport['run'] }
 # Three outcomes here, not two - and the third one used to be SILENT. With no
 # report at all $launchFrames stays $null, and in PowerShell `$null -eq 0` is
 # FALSE, so a missing report skipped this warning entirely: the GUI opened, Enable
@@ -1013,16 +1157,17 @@ if (-not $reportIsOurs) {
   Warn "Check the device's 12 V and its status LED before you blame your code."
   Write-Host ""
 }
-# $noguiFlag, NOT $nogui. PowerShell variable names are case-INSENSITIVE, so
-# `$nogui` and the `[switch]$NoGui` parameter are the same variable - and
-# assigning the string '0' to a switch-typed parameter is a terminating
-# ArgumentTransformationMetadataException:
-#   Cannot convert value "System.String" to type "SwitchParameter".
-# It aborted every normal launch at exactly this line, while -SmokeTest sailed
-# past because it exits several steps earlier. A green smoke test therefore said
-# nothing whatever about whether the GUI launch worked, which is worth
-# remembering the next time this file grows a check.
-$noguiFlag = '0'; if ($NoGui) { $noguiFlag = '1' }
+# The -NoGui flag used to be turned into a string here, and the line that did it
+# was spelled $nogui - which PowerShell, whose variable names are case-INSENSITIVE,
+# treats as the [switch]$NoGui parameter itself. Assigning '0' to a switch is a
+# terminating ArgumentTransformationMetadataException, and it aborted every normal
+# launch at exactly that line while -SmokeTest sailed past, because the smoke test
+# exits several steps earlier. A green smoke test therefore said nothing whatever
+# about whether the GUI launch worked.
+#
+# The conversion now happens inside Invoke-BenchLaunch, which takes the switch as a
+# switch. The trap is worth remembering the next time this file grows a check:
+# $padCount and $padSlots are named as they are for the same reason.
 if ($TunerOnly) {
   # The last thing on the screen before a bus goes live, so it says the two
   # things somebody standing at the bench has to know: nothing of theirs is
@@ -1077,22 +1222,27 @@ if ($WebDS) {
 }
 
 try {
-  if ($TunerOnly) {
-    # $BusName has already passed the whitelist above (letters, digits, dot, dash,
-    # underscore) on its way into bench-up.sh's own bash -c, so interpolating it
-    # here is the same risk as there, which is none. $ArmMinutes is [int] and
-    # cannot carry anything that would need quoting at all.
-    wsl.exe -d $Distro -- bash -c "TUNER=1 BENCH_BUS='$BusName' BENCH_TUNER_MINUTES=$ArmMinutes BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
-  } elseif ($WebDS) {
-    # $BusName has passed the same whitelist as the -TunerOnly line above, and
-    # $WebDSPort is an [int] that has already been range-checked, so neither can
-    # carry anything that would need quoting inside this bash -c.
-    wsl.exe -d $Distro -- bash -c "WEBDS=1 BENCH_BUS='$BusName' BENCH_WEBDS_PORT=$WebDSPort BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
-  } else {
-    wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
-  }
+  # $BusName has already passed the whitelist above (letters, digits, dot, dash,
+  # underscore) on its way into bench-up.sh, and $WebDSPort and $ArmMinutes are
+  # [int]s that have been range-checked, so nothing here can carry anything that
+  # would need quoting wherever it lands.
+  $launchMode = if ($TunerOnly) { 'tuner' } elseif ($WebDS) { 'webds' } else { 'robot' }
+  Invoke-BenchLaunch -Mode $launchMode -Bus $BusName -Cwd $Project `
+    -WebDSPort $WebDSPort -ArmMinutes $ArmMinutes -RunId $RunId -NoGui:$NoGui | Out-Null
 } finally {
   if ($browser) { Remove-Job -Job $browser -Force -ErrorAction SilentlyContinue }
+  # On the VM backend this is what Ctrl-C means. There, the JVM is behind a socket
+  # and Ctrl-C reaches only the poll loop above, so the session has to be ended
+  # deliberately - benchd signals the whole process group, which is exactly what a
+  # Ctrl-C in a terminal would have done. A no-op on the WSL backend, where the
+  # signal already reached java directly.
+  #
+  # Not the only defence, and not the one that matters most: the enable is a
+  # 100 ms Phoenix lease, so anything that stops that JVM at all - this, a closed
+  # terminal, the VM being powered off - takes the actuators down within a tenth
+  # of a second with no software of ours needing to run.
+  Stop-BenchSession
+  Stop-BenchBackend
   # Stopping the bridge is a SAFETY step, not tidying. Closing its socket is what
   # re-centres the virtual pads: padd.py neutralises every axis and button on
   # EVERY device the moment the connection drops. Without it a pad left
