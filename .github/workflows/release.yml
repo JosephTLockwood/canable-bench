@@ -7,6 +7,23 @@
 # The build needs nothing installed on the runner - tools/build-release.ps1
 # compiles with the .NET Framework compiler that ships inside Windows - so this
 # is a plain windows-latest job with no setup steps.
+#
+# WHAT THIS WORKFLOW DELIBERATELY DOES NOT BUILD
+#
+# The school-computer edition. canable-bench-vm-setup.exe carries the SHA-256 of
+# a Linux guest image and a trimmed QEMU, and those two assets cannot be produced
+# here: the image is built by booting a VM under KVM, which this runner does not
+# offer, and it is 800 MB, which is not a thing to generate and upload on every
+# tag. They are built once per release on a machine with /dev/kvm - see
+# vm/build-image.sh - and published from there:
+#
+#     sudo vm/build-image.sh                        # -> out/bench.qcow2
+#     vm/trim-qemu.sh --from <extracted qemu>       # -> out/qemu.zip
+#     .\tools\build-release.ps1 -Version v0.3.0 -Publish -VmAssets <out>
+#
+# Either order works. This job creates the release if the tag has none yet and
+# adds its exe to whatever is already there if it does, so a hand-published VM
+# edition is not clobbered by a later tag push and vice versa.
 name: release
 
 on:
@@ -55,6 +72,21 @@ jobs:
           # dist/release-notes.md is written by the build step above, so the
           # "this exe is unsigned" wording lives in exactly one place and a
           # hand-run `-Publish` produces the same release body as CI.
-          gh release create "${{ github.ref_name }}" dist/canable-bench-setup.exe `
-            --title "canable-bench ${{ github.ref_name }}" `
-            --notes-file dist/release-notes.md
+          #
+          # Upload-if-it-exists, create-if-it-does-not. The school edition's exe
+          # and its two large assets are published by hand from a machine with
+          # KVM (see the header), and that can happen before or after this tag is
+          # pushed - so a bare `gh release create` would either fail on an
+          # existing release or, worse, be the thing that made the ordering
+          # matter. --clobber replaces only the file named here.
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag already exists - adding the WSL installer to it"
+            gh release upload $tag dist/canable-bench-setup.exe --clobber
+          } else {
+            gh release create $tag dist/canable-bench-setup.exe `
+              --title "canable-bench $tag" `
+              --notes-file dist/release-notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publishing $tag failed" }

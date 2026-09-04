@@ -47,6 +47,20 @@ param(
   # something to rely on. 'tcg' forces the emulator that always works.
   [ValidateSet('auto', 'tcg', 'whpx')]
   [string]$Accel = 'auto',
+  # The CPU the guest is told it has, and NOT 'max'.
+  #
+  # `-cpu max` means "every feature the accelerator claims to support", and under
+  # TCG those claims have holes. The JVM reads CPUID, believes it, and the JIT
+  # emits an instruction the emulator does not really implement - which surfaced
+  # here as SIGILL inside C1-compiled java.net.URI.match, taking the Gradle daemon
+  # with it and failing a session with "gradle could not extract the linux
+  # natives". Intermittent, which is worse than broken: several runs before it had
+  # done exactly the same work without complaint.
+  #
+  # Nehalem is real silicon that TCG models faithfully, and it carries SSE4.2 and
+  # POPCNT so the JVM still gets its common intrinsics. Override only with a
+  # reason and a measurement.
+  [string]$Cpu = 'Nehalem',
   # Host ports, all bound to 127.0.0.1. Every one of these is an unauthenticated
   # door into the guest; loopback is the whole of what protects them.
   [int]$CanPort = 9900,
@@ -330,7 +344,7 @@ switch ($Accel) {
   }
 }
 $qemuArgs += @(
-  '-cpu', 'max',
+  '-cpu', $Cpu,
   '-smp', "$Smp",
   '-m', $Mem,
   '-drive', "file=$Disk,if=virtio,format=qcow2,discard=unmap",
@@ -453,30 +467,96 @@ Say "console log  $ConsoleLog"
 if ($NoWait) { exit 0 }
 
 # ------------------------------------------------------------------- wait ----
-Say "waiting for the guest (40-60 s under emulation is normal)"
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$dots = 0
-while ($sw.Elapsed.TotalSeconds -lt $WaitSeconds) {
-  if ($proc.HasExited) {
-    Write-Host ""
-    $why = ''
-    if (Test-Path -LiteralPath $stderr) { $why = (Get-Content -LiteralPath $stderr -Raw).Trim() }
-    Fail "QEMU stopped while the guest was booting (code $($proc.ExitCode)).`n          $why`n          Console: $ConsoleLog"
-  }
+
+function Test-GuestPanic {
+  <#
+    Did the guest kernel panic on the way up?
+
+    Worth checking rather than waiting out the full timeout, because the
+    commonest one here is not a real fault: emulating a CPU in software makes the
+    guest's timer calibration flaky, and it fails as
+
+      Kernel panic - not syncing: IO-APIC + timer doesn't work!
+
+    perhaps one boot in ten, on a host that is otherwise busy. It is not
+    deterministic and it is not the image - the same image boots either side of
+    it - so the right response is to try again, not to read the panic.
+  #>
+  if (-not (Test-Path -LiteralPath $ConsoleLog)) { return $null }
   try {
-    $h = (Invoke-WebRequest -Uri "http://127.0.0.1:$BenchdPort/health" -UseBasicParsing -TimeoutSec 2).Content.Trim()
-    Write-Host ""
-    Ok "guest up in $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s - $h"
-    exit 0
-  } catch {
-    Write-Host -NoNewline '.'
-    if ((++$dots % 60) -eq 0) { Write-Host "" }
-    Start-Sleep -Seconds 1
-  }
+    $text = Get-Content -LiteralPath $ConsoleLog -Raw -ErrorAction Stop
+  } catch { return $null }
+  if ($text -match 'Kernel panic - not syncing: ([^\r\n]*)') { return $Matches[1].Trim() }
+  return $null
 }
-Write-Host ""
-Warn "the guest has not answered on 127.0.0.1:$BenchdPort after $WaitSeconds s."
-Warn "QEMU is still running (pid $($proc.Id)); it may just be slow. The last of"
-Warn "the guest console is usually the fastest way to tell:"
-Say  "  Get-Content '$ConsoleLog' -Tail 30"
-exit 1
+
+# One retry, and one only. A boot that panics costs forty seconds to redo and the
+# panic above is a coin flip; a boot that panics TWICE is telling you something
+# about the image or the machine, and quietly retrying for ever would hide it.
+$attempt = 1
+while ($true) {
+  Say "waiting for the guest (40-60 s under emulation is normal)"
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $dots = 0
+  $panic = $null
+  $up = $false
+  while ($sw.Elapsed.TotalSeconds -lt $WaitSeconds) {
+    if ($proc.HasExited) {
+      Write-Host ""
+      $why = ''
+      if (Test-Path -LiteralPath $stderr) { $why = (Get-Content -LiteralPath $stderr -Raw).Trim() }
+      Fail "QEMU stopped while the guest was booting (code $($proc.ExitCode)).`n          $why`n          Console: $ConsoleLog"
+    }
+    try {
+      $h = (Invoke-WebRequest -Uri "http://127.0.0.1:$BenchdPort/health" -UseBasicParsing -TimeoutSec 2).Content.Trim()
+      Write-Host ""
+      Ok "guest up in $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s - $h"
+      $up = $true
+      break
+    } catch {
+      $panic = Test-GuestPanic
+      if ($panic) { Write-Host ""; break }
+      Write-Host -NoNewline '.'
+      if ((++$dots % 60) -eq 0) { Write-Host "" }
+      Start-Sleep -Seconds 1
+    }
+  }
+  if ($up) { exit 0 }
+
+  if ($panic -and $attempt -eq 1) {
+    Warn "the guest kernel panicked while booting:"
+    Say  "  $panic"
+    Say  "That is usually the emulated timer, not the image - it happens perhaps"
+    Say  "one boot in ten on a busy machine. Trying once more."
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Remove-Item -LiteralPath $ConsoleLog -ErrorAction SilentlyContinue
+    $proc = Start-Process -FilePath $Qemu -ArgumentList $qemuArgs -PassThru -WindowStyle Hidden `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    @{
+      pid = $proc.Id; started = (Get-Date).ToString('o'); benchd = $BenchdPort
+      webds = $WebDSPort; tuner = $TunerPort; nt = $NtPort; ssh = $SshPort
+      can = $CanPort; accel = $Accel; disk = $Disk
+    } | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    Ok "QEMU restarted (pid $($proc.Id))"
+    $attempt++
+    continue
+  }
+
+  if ($panic) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $StateFile -ErrorAction SilentlyContinue
+    Fail "the guest kernel panicked twice while booting:`n" +
+         "          $panic`n`n" +
+         "          Twice is not the coin flip the emulated timer usually is. Try:`n" +
+         "            vm\start-vm.ps1 -Reset          throw the guest disk away`n" +
+         "            vm\start-vm.ps1 -Smp 2          fewer vCPUs to emulate`n" +
+         "          Full console: $ConsoleLog"
+  }
+
+  Warn "the guest has not answered on 127.0.0.1:$BenchdPort after $WaitSeconds s."
+  Warn "QEMU is still running (pid $($proc.Id)); it may just be slow. The last of"
+  Warn "the guest console is usually the fastest way to tell:"
+  Say  "  Get-Content '$ConsoleLog' -Tail 30"
+  exit 1
+}

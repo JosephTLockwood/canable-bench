@@ -37,6 +37,38 @@ minutes and then stops on its own.
 **New computer? Read [SETUP.md](SETUP.md)** — wiring, prerequisites,
 troubleshooting, and what the harness is doing under the hood.
 
+## School computers (no WSL, no admin)
+
+Everything above needs WSL2, and WSL2 needs an administrator and a reboot. On a
+school computer a student has neither. Download
+**`canable-bench-vm-setup.exe`** instead: it runs the same bench inside a Linux
+guest under QEMU, in **pure software emulation** — no WSL, no Hyper-V, no driver,
+no service, nothing installed, and no elevation at any point.
+
+The CANable stays a COM port on Windows, so there is nothing to hand over and no
+driver to install. There is no window to open either, so Enable, the OpMode list,
+the live log and the gamepads are served to your browser instead.
+
+```powershell
+%USERPROFILE%\canable-bench\run-bench.cmd
+```
+
+Measured against a Talon FX: 52 s to boot the guest, 57 s for a whole session
+once warm, a 21.8 ms driver-station tick against a 20 ms target, and 28,660 CAN
+frames in a session with zero errors. The enable bit flipping on the wire, and
+the arm's Talon answering only while enabled, are the same on the emulated guest
+as on WSL. The first run on a new project costs about twelve minutes, almost all
+of it extracting that project's Linux libraries; later runs skip it.
+
+The two large pieces — a **802 MB** guest image and a **42 MB** trimmed QEMU — are
+release assets rather than repository contents, fetched once and checked against a
+SHA-256 built into the installer. For a room with no internet, put them on a
+memory stick and pass `--assets D:\`.
+
+Full detail, including how to tell an AppLocker block from SmartScreen from
+antivirus, and the fallback if the machine refuses all of it:
+[SETUP.md §8](SETUP.md#8-school-computers-no-wsl-no-hyper-v-no-administrator).
+
 ## Commands
 
 `setup.ps1` and `run-bench.ps1` take `-Project <path>` to work on a project other
@@ -66,10 +98,22 @@ vscode-ext/        the VS Code extension those commands come from
 SETUP.md           full instructions for a new computer
 lib/
   Usb.ps1          shared helpers: usbipd JSON, elevation, the WSL keepalive
+  Backend.ps1      the two ways this reaches Linux - wsl and vm - behind one set
+                   of verbs. Nothing else runs a shell in Linux directly
+vm/                the school-computer edition: a Linux guest under QEMU
+  start-vm.ps1     start/stop/status/reset the guest. TCG by default, no admin
+  can-relay.ps1    COM port <-> the guest's CAN console, both ways
+  build-image.sh   builds bench.qcow2 in WSL under KVM. A BUILD tool
+  trim-qemu.sh     cuts a 1.2 GB QEMU down to the 123 MB this bench runs
+  prototype/       how the whole idea was proved. Numbers in NOTES.md
+  qemu/            not in git: 123 MB of DLLs, a release asset
+  bench.qcow2      not in git: 802 MB guest image, a release asset
 wsl/
   setup.sh         packages, kernel modules, CTRE hardware natives
   bench-up.sh      reinstalls modules, brings up the bus, reports what answered
   stage.sh         installs the Windows-built jar; refreshes Linux natives
+  benchd.py        the guest daemon: the whole bench over one TCP port, because
+                   a QEMU guest has no shell for Windows to reach into
   run-robot.sh     overlays hardware natives and launches the jar - or, with
                    TUNER=1 or WEBDS=1, one of the two .java files below instead
   TunerServer.java -TunerOnly: diagnostics server + the enable, no robot code.
@@ -102,6 +146,24 @@ By hand, on any Windows machine with a checkout:
 There is no toolchain to install: it compiles with the C# compiler that ships
 inside Windows, and takes the payload from `git archive` so the shell scripts
 keep the LF endings `.gitattributes` gives them.
+
+The **school-computer** installer needs the two large assets, which CI cannot
+build — the guest image is made by booting a VM under KVM and is 800 MB. Build
+them once on a machine with `/dev/kvm`, then publish everything together:
+
+```bash
+sudo vm/build-image.sh                       # -> out/bench.qcow2
+vm/trim-qemu.sh --from /path/to/extracted-qemu   # -> out/qemu.zip
+```
+
+```powershell
+.\tools\build-release.ps1 -Version v0.3.1 -Publish -VmAssets \\wsl$\Ubuntu-24.04\opt\vmbuild\out
+```
+
+`-VmAssets` is what makes `canable-bench-vm-setup.exe` exist at all: the exe
+carries the SHA-256 of both files and refuses to install anything that does not
+match, so an exe built without them would be one that cannot verify what it
+downloads. Without it the build says so and produces only the WSL installer.
 
 Inside WSL, `/opt/bench` holds:
 

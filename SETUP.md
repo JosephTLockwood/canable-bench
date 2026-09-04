@@ -35,6 +35,13 @@ for you.
 | **WPILib installed, and a project that builds** | Setup pins the Linux natives to the versions *your* project declares, so it needs one. `.\gradlew.bat build` should already work — the bench uses your existing Windows toolchain, it does not install a second one. |
 | **Administrator, once** | Two steps genuinely need it: installing usbipd-win, and claiming the CANable for WSL. You will see UAC prompts. Nothing else is elevated. |
 
+**Not an administrator on this computer?** Then none of the WSL row is available
+to you, and the rest of this section does not apply. Skip to
+[§8, school computers](#8-school-computers-no-wsl-no-hyper-v-no-administrator):
+the same bench runs inside an emulated Linux guest with nothing installed, no
+elevation and no driver. It is slower, and it needs an **slcan-firmware** CANable
+(`16d0:117e`) rather than a candleLight one.
+
 Also worth knowing before you start:
 
 - **~5 GB of free disk.** A finished install measures 3.4 GB inside WSL: about
@@ -407,6 +414,42 @@ The first row is the Driver Station enable bit flipping because a button in a
 browser was clicked. The second is the whole chain in one line: the browser's
 Gamepad API → an HTTP POST → HAL joystick axis 2 → `leftTrigger()` →
 `arm.runFast()` → a frame on the wire addressed to the arm's Talon.
+
+#### Two ways an emulated CPU lies, and what to do about them
+
+Both of these are real, both are **intermittent**, and intermittent is worse than
+broken — the same session does the same work correctly several times and then does
+not.
+
+**Do not run the guest with `-cpu max`.** That means "every feature the
+accelerator claims to support", and under TCG some of those claims are not true.
+The JVM reads CPUID, believes it, and the JIT emits an instruction the emulator
+does not really implement:
+
+```
+#  SIGILL (0x4) at pc=0x00007e55b865d003
+# Problematic frame:
+# J 451 c1 java.net.URI.match(CJJ)Z java.base@25.0.4
+```
+
+which killed the Gradle daemon and failed the session as *"gradle could not
+extract the linux natives"* — a message about the network, for a fault in the CPU.
+`vm\start-vm.ps1` therefore asks for **Nehalem**: real silicon TCG models
+faithfully, with SSE4.2 and POPCNT so the JVM still gets its common intrinsics. It
+costs about fifteen seconds of boot time and buys a bench that does the same thing
+twice. `-Cpu <model>` overrides it; do that with a measurement, not a hunch.
+
+**The guest kernel sometimes panics on the way up**, roughly one boot in ten on a
+busy machine:
+
+```
+Kernel panic - not syncing: IO-APIC + timer doesn't work!
+```
+
+That is the emulated timer failing calibration, not the image — the same image
+boots either side of it. `start-vm.ps1` watches the console for it and restarts
+the guest once by itself, which costs forty seconds and needs nobody to notice.
+Twice in a row is a real signal and it stops and says so.
 
 #### Two findings worth keeping
 
@@ -846,6 +889,229 @@ wsl -d Ubuntu-24.04 -u root -- rm -rf /usr/src/wsl-kernel   # ~12 GB
 Setup re-clones it automatically if it is ever needed again. Note the WSL virtual
 disk does not shrink on its own; use `wsl --manage Ubuntu-24.04 --resize` or
 `Optimize-VHD` if you want the space back on Windows.
+
+---
+
+## 8. School computers: no WSL, no Hyper-V, no administrator
+
+Everything above needs WSL2, and WSL2 needs `wsl --install` in an administrator
+PowerShell and a reboot. On a school computer a student has neither, and asking
+IT to install a Linux subsystem on a lab machine is not a conversation that ends
+well. This section is the answer to that: the same bench, the same code, the same
+hardware, in a Linux guest running under QEMU **in pure software emulation** —
+which needs no hypervisor, no driver, no service and no elevation at any point.
+
+Download **`canable-bench-vm-setup.exe`** from the
+[releases page](https://github.com/JosephTLockwood/canable-bench/releases) and
+run it. It unpacks the bench into `%USERPROFILE%\canable-bench`, fetches two more
+files from the same release, and writes a `run-bench.cmd` you double-click every
+session after that.
+
+### Why this works where the normal edition does not
+
+Four separate things had to be true, and each of them is a decision rather than a
+lucky accident:
+
+1. **QEMU is a plain user-mode program.** It is a folder of DLLs and one .exe,
+   unpacked into your own profile. Nothing is registered, installed or
+   configured, and nothing asks for elevation.
+2. **The guest runs in TCG — software emulation — not virtualisation.** Hardware
+   acceleration on Windows means the Windows Hypervisor Platform, which is a
+   Windows *feature* and therefore an administrator. TCG needs none of it. If
+   somebody has already enabled WHPX the bench uses it and gets faster; that is a
+   bonus and never a requirement.
+3. **The CANable never leaves Windows.** It is an slcan-firmware adapter, which
+   Windows presents as a COM port on its own in-box `usbser` driver — no driver
+   to install, and no `usbipd` to hand the device to Linux. `vm\can-relay.ps1`
+   copies its bytes between that COM port and a socket, and the guest sees a
+   virtio console it drives `slcand` on. **A candleLight/gs_usb adapter cannot
+   work here** — it is a raw USB device with no serial interface, so reaching it
+   would need USB passthrough, which needs a driver, which needs an
+   administrator.
+4. **There is no window to open.** A headless guest has no display, so the
+   Simulation GUI cannot run — which is exactly why
+   [`-WebDS`](#the-driver-station-in-a-browser--webds) was built first. Enable,
+   the OpMode list, the live log and the gamepads are served to your browser
+   through a forwarded port, and that port is the only thing that has to get out
+   of the VM.
+
+### Running it
+
+```powershell
+%USERPROFILE%\canable-bench\run-bench.cmd
+```
+
+or, spelled out:
+
+```powershell
+C:\path\to\canable-bench\run-bench.ps1 -Backend vm
+```
+
+`-Backend` decides which Linux the bench reaches — `wsl`, `vm`, or `auto`, which
+picks `wsl` when that distribution is present and `vm` when it is not. On a
+machine with no `wsl.exe` that is not a preference but the only answer. The
+installer pins `-Backend vm` into `run-bench.cmd` deliberately: if WSL ever
+appears on the machine, that is not a reason to start using a bench nobody set up.
+
+Everything else is the same. `-TunerOnly`, `-SmokeTest` and `-WebDS` all work on
+both backends, the same scripts run inside Linux, and the session says the same
+things in the same order — which is what makes a problem on one reproducible on
+the other.
+
+The VM is left **running between sessions** on purpose. Booting costs forty
+seconds and everything expensive a session builds lives on its disk, so starting
+the bench twice in a lesson should cost one boot. Manage it directly with:
+
+```powershell
+vm\start-vm.ps1 -Status     # what is running, and on which ports
+vm\start-vm.ps1 -Stop       # shut the guest down cleanly
+vm\start-vm.ps1 -Reset      # throw its disk away and start again
+```
+
+`-Reset` is cheap because the published image is never written to: the guest
+writes to a copy-on-write overlay (`vm\disk.qcow2`) layered over it, so resetting
+deletes one file instead of costing another 800 MB download — and the image's
+SHA-256 stays checkable for the life of the install.
+
+### What it costs
+
+Measured on this machine (Ryzen 7 5800H), guest at 4 vCPU and 3 GB, against a
+Talon FX over the CANable at 1 Mbit:
+
+| | pure emulation (TCG) | with WHPX, where it is enabled |
+|---|---|---|
+| Boot, to the guest answering | **52 s** | 10 s |
+| A whole session, warm — push, stage, verify | **57 s** | 21 s |
+| A whole session, **cold**, first run on a project | **713 s** | 55 s |
+| `run` to the driver station serving, warm | **38 s** | 7 s |
+| Driver-station control tick (asking for 20 ms) | **21.8 ms mean, 27.5 ms worst** | 20.8 / 22.5 ms |
+| QEMU on the Windows side, robot running | ~105% of one core, 1.8 GB | lower |
+| CAN frames in one session | 28,660 rx / 5,024 tx, **0 errors, 0 drops, 0 missed** | same |
+
+The cold figure is the one to plan a lesson around, and almost all of it is the
+native extraction described below — **713 seconds against 57** for the same
+session once the guest has done it. A second client polling the driver station (a
+browser *and* a script, say) moves the control tick to about 24 ms mean and 29 ms
+worst; the robot's own loop is 20 ms, so there is room but not a lot of it.
+
+These are with the CPU model the bench actually asks for. `-cpu max` boots in
+38 s and does the cold session in 543, and it is **not** what ships — see the note
+on SIGILL below. Fourteen seconds of boot is a cheap price for a bench that does
+the same thing twice.
+
+And on the wire, which is the only evidence that counts. `candump` for five
+seconds either side of pressing Enable in the browser, with the left trigger held:
+
+| CAN ID | disabled | enabled |
+|---|---|---|
+| `000401BF` — CTRE's enable broadcast | `34 00 80 …` | **`35 00 80 …`** |
+| `02041D9F` — device `0x1F` = **Talon FX 31** | absent | **403 frames** |
+
+Identical to the same test on the WSL bench. A browser on Windows pressed a
+button, and a motor on an emulated Linux machine's CAN bus turned.
+
+Downloads, once: the guest image is **802 MB** compressed and QEMU is **42 MB**
+zipped (123 MB unpacked, trimmed from a 1.2 GB upstream build down to the import
+closure of the two programs the bench actually runs).
+
+### The natives problem, and what it costs
+
+This is the honest weak point of the VM edition, so it is worth stating plainly.
+
+The one thing Windows cannot produce is the **Linux** JNI natives — a Windows
+build extracts `.dll` files, and the shadow jar embeds no natives at all. On the
+WSL backend those are extracted by running Gradle inside Linux
+([why](#4-run-it-every-session)), keyed on a fingerprint of the files that declare
+the build. The VM backend does exactly the same thing, in a guest with an emulated
+CPU, and **that one step is the difference between a 53-second session and a
+543-second one** — Gradle downloads itself, resolves the project's dependencies
+and extracts 46 shared libraries, all on a CPU being simulated in software. It
+happens:
+
+- on the **first run** of a project on a given machine, and
+- whenever `build.gradle`, `settings.gradle`, `gradle.properties`,
+  `vendordeps/` or the Gradle wrapper properties change — because any of those
+  can change which natives resolve.
+
+It does **not** happen on an ordinary session. The launcher reads the fingerprint
+out of the guest before it starts anything expensive and says which kind of run
+this is going to be, so nobody is left watching a silent terminal wondering.
+
+Two things make it bearable, and a third would make it go away:
+
+- The guest keeps its Gradle cache, so a later refresh re-extracts from local
+  zips and never returns to the network.
+- The VM stays up between sessions, so a lesson pays this once at most.
+- **`benchd` accepts a pre-extracted natives bundle** over `POST /natives`, which
+  is the route out: one team project has one fingerprint, so a bundle extracted
+  once on a machine with a real CPU would let every school PC skip Gradle
+  entirely. That is not wired into the launcher yet — the endpoint and the
+  fingerprint reporting exist so that it can be.
+
+### When Windows will not let it run
+
+Three completely different things block a downloaded executable on a managed
+machine, they look similar, and only one of them has a student-side answer. Tell
+them apart before asking anybody for anything.
+
+| What you see | What it is | What to do |
+|---|---|---|
+| **"Windows protected your PC"**, with *More info* → *Run anyway* | **SmartScreen** reputation. The exe is not code-signed, so it has no reputation. This is the expected first-run experience and is not a policy block. | Click *More info*, then *Run anyway*. Nothing else is needed. |
+| **"This app has been blocked by your system administrator"**, or the exe simply refuses with no dialog you can dismiss | **AppLocker** or **WDAC** application-control policy. A student cannot override this and no switch in this project can either. | Ask IT to allow `%USERPROFILE%\canable-bench\`, or use the fallback below. |
+| The download **disappears**, or "the file contains a virus", or Protection History shows a detection | **Endpoint protection** — Defender or a third-party AV — quarantined it. An unsigned self-extracting installer that unpacks an emulator is a fair description of something worth looking at. | Ask IT for a folder exclusion. Do not disable the AV. |
+| The installer runs, but `qemu-system-x86_64.exe` exits instantly with nothing on screen | Usually a Defender **ASR** rule — most often *Block executable files from running unless they meet a prevalence, age, or trusted list criterion*. | Ask IT to exclude the folder from that rule. `vm\vm-stderr.log` is worth reading first, in case it is something ordinary. |
+| The bench starts, but the CANable's COM port cannot be opened | A **device installation** or **removable storage** policy, or something else already has the port. | Close Tuner X and any serial terminal first. If it still fails, it is policy. |
+
+To tell an application-control block from an antivirus one without guessing:
+
+```powershell
+# Is application control blocking this exact file? (may need IT to run)
+Get-AppLockerPolicy -Effective -Xml | Out-File "$env:TEMP\policy.xml" -Encoding utf8
+Test-AppLockerPolicy -XmlPolicy "$env:TEMP\policy.xml" `
+  -Path .\canable-bench-vm-setup.exe -User Everyone
+
+# Did antivirus take it?
+Get-MpThreatDetection | Select-Object -Last 5 InitialDetectionTime, Resources
+```
+
+An AppLocker denial is also logged to *Applications and Services Logs → Microsoft
+→ Windows → AppLocker → EXE and DLL* as event **8004**; an ASR block appears in
+*Microsoft-Windows-Windows Defender/Operational* as event **1121**. Both of those
+are usually readable only by IT, which is itself useful information: if you cannot
+see the log, you cannot fix the cause either, and the fallback is the answer.
+
+### The fallback: one Linux box the whole team browses to
+
+If a school PC will not run the installer, nothing about the bench has to change —
+only where it runs. `-WebDS` serves the driver station over HTTP, so a single
+Linux machine the team owns (an old laptop, a Raspberry Pi 4 or better) with the
+CANable plugged into it *is* the bench, and every student reaches it with a
+browser. No installer, no policy, nothing on the school PC but a URL.
+
+The Linux half mostly carries over, and the parts that do not are the parts that
+exist *because* of WSL. `bench-up.sh`, `stage.sh`, `run-robot.sh`, `BenchDS.java`
+and `benchd.py` are ordinary Linux and need nothing changed. `setup.sh` is the
+exception: much of it builds and installs kernel modules that Microsoft's WSL
+kernel does not ship, and a real distribution ships `slcan`, `vcan` and `can-dev`
+already — so on a normal box you want its package list (`can-utils`, `rsync`,
+`unzip`, `curl`, `gawk`, `binutils`, `psmisc`, a JDK) and its `fetch_natives`
+function, not the module work. `vm/build-image.sh`'s cloud-init block is the
+shortest description of what a from-scratch bench box actually needs.
+
+Then, with the CANable on `/dev/ttyACM0` and `/opt/bench` populated:
+
+```bash
+sudo BENCH_RUN_ID=box BENCH_PADS=0 /opt/bench/bench-up.sh canivore
+BENCH_WEBDS_BIND=0.0.0.0 WEBDS=1 BENCH_BUS=canivore /opt/bench/run-robot.sh
+```
+
+**Read this before you do that.** `BENCH_WEBDS_BIND=0.0.0.0` puts the Enable
+button on the network, and there is **no authentication of any kind** on it: the
+Enable is a POST with no credential, and anyone who can reach the port can arm the
+bus. That is fine on an isolated switch or a robot-lab VLAN and is not fine on a
+school network. The heartbeat, the ownership rule and the 100 ms Phoenix lease all
+still hold — whoever last pressed Enable holds it, and it dies with their page —
+but none of those decide *who* is allowed to press it.
 
 ---
 
