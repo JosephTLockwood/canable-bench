@@ -136,7 +136,7 @@ public final class BenchDS {
    * The two cannot both be fed from six axes, so the page picks, and it defaults
    * to the NiDs order. That is not a preference: it is what the Simulation GUI
    * writes when "Map gamepad" is ticked, which is what this bench has always
-   * delivered, and a -WebDS run whose right stick drove the triggers where a GUI
+   * delivered, and a bench run whose right stick drove the triggers where a GUI
    * run drove the right stick would be the worst kind of difference between the
    * two modes - silent, and only visible on the hardware.
    */
@@ -218,7 +218,7 @@ public final class BenchDS {
   public static void main(String[] argv) throws Exception {
     if (argv.length < 3) {
       System.err.println("usage: BenchDS <http-port> <bus-name> <jar> [robot args...]");
-      System.err.println("       Launch it through run-bench.ps1 -WebDS, which resolves all three.");
+      System.err.println("       Launch it through run-bench.ps1 (or CANable Bench), which resolves all three.");
       System.exit(2);
     }
     httpPort = parsePort(argv[0]);
@@ -268,7 +268,7 @@ public final class BenchDS {
       // stderr through `tee`), so an empty value means somebody launched this by
       // hand and the log pane has nothing to read.
       note("no BENCH_WEBDS_LOG set - the log pane will stay empty; robot output is");
-      note("on the terminal only. Launch through run-bench.ps1 -WebDS to get both.");
+      note("on the terminal only. Launch through run-bench.ps1 (or CANable Bench) to get both.");
     }
 
     startHttp();
@@ -1042,7 +1042,7 @@ public final class BenchDS {
     System.out.println("");
     System.out.println("   The page's Enable is the Simulation GUI's Enable: it writes the");
     System.out.println("   same HAL control word. What your OpMode commands will move.");
-    System.out.println("   Ctrl-C here disables, whatever the browser thinks.");
+    System.out.println("   Stop (Ctrl-C in a terminal) disables, whatever the browser thinks.");
     System.out.println("   ============================================================");
     System.out.println("");
     System.out.flush();
@@ -1280,7 +1280,7 @@ document.addEventListener("visibilitychange", () => {
 //
 //   ds       NiDsXboxController / CommandNiDsXboxController - what the real NI
 //            Driver Station sends, and what the Simulation GUI writes with
-//            "Map gamepad" ticked. The default here, so a -WebDS run and a GUI
+//            "Map gamepad" ticked. The default here, so a bench run and a GUI
 //            run feel identical.
 //   gamepad  Gamepad / CommandGamepad - the new 2027 class. Sticks before
 //            triggers, a Guide button, and the D-pad as four real buttons.

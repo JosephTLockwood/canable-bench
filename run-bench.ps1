@@ -39,6 +39,11 @@
     -RefreshNatives    re-extract the Linux natives
     -Accel <mode>      auto (default), tcg, or whpx
 
+  STUDENTS DO NOT RUN THIS DIRECTLY. canable-bench.exe - the CANable Bench window
+  the installer puts on the desktop - runs it hidden with these same switches and
+  shows its output; its Stop button is this script's Ctrl-C. Everything the bench
+  does is still here, and a terminal is still a fine way to drive it.
+
   THE DRIVER STATION IS A WEB PAGE, and not as a stylistic choice. The guest is
   headless: there is no display for the WPILib Simulation GUI to open on, and
   libhalsim_gui takes the JVM down with it when it cannot initialise. So Enable,
@@ -257,7 +262,8 @@ if ($BusName -eq 'auto') {
     Warn "a single adapter can only serve one of them, and the others will be"
     Warn "silently unreachable - including in the smoke test."
     Say  ""
-    Say  "Pick one explicitly:"
+    Say  "Pick one explicitly - type it in the Bus name box under Advanced options"
+    Say  "in CANable Bench, or from a terminal:"
     Say  "    $Bench\run-bench.ps1 -BusName $($scan.Usable[0].Name)"
     Fail "refusing to guess which bus you meant"
   }
@@ -303,10 +309,11 @@ if ($scan.All -cnotcontains $BusName) {
     Say  "    (none - is the bus name held in a constant or variable?)"
   }
   Say  ""
-  Say  "Fix by passing the name explicitly:"
+  Say  "Fix by naming the bus your code uses: the Bus name box under Advanced"
+  Say  "options in CANable Bench, or from a terminal:"
   Say  "    $Bench\run-bench.ps1 -BusName <the name your code uses>"
-  Say  "Or, if the name lives in a constant and you know it matches:"
-  Say  "    $Bench\run-bench.ps1 -AllowBusMismatch"
+  Say  "Or, if the name lives in a constant and you know it matches, tick"
+  Say  "'Allow bus mismatch' (or pass -AllowBusMismatch)."
   if (-not $AllowBusMismatch) { Fail "refusing to run against a bus your code never asks for" }
   Warn "continuing anyway (-AllowBusMismatch)"
 }
@@ -663,7 +670,7 @@ if ($SmokeTest) {
   Ok "PASS - Phoenix connected to $BusName, not the simulator"
   Say "devices answering on the bus: $devices"
   Write-Host ""
-  Say "The rig is good. Run without -SmokeTest for the driver station."
+  Say "The rig is good. Press Run robot code (or run without -SmokeTest) for the driver station."
   exit 0
 }
 
@@ -729,13 +736,13 @@ if ($TunerOnly) {
   if ($ArmMinutes -eq 0) {
     Warn "-ArmMinutes 0: it stays armed until you stop it. Nothing will time out."
   } else {
-    Say  "It disarms itself after $ArmMinutes minutes, or the moment you Ctrl-C."
+    Say  "It disarms itself after $ArmMinutes minutes, or the moment you press Stop (Ctrl-C here)."
   }
 } else {
   Say  "OpMode + Enable are in your browser:  http://127.0.0.1:$WebDSPort/"
   Say  "Gamepads come from the browser too - press a button on one to wake it."
   Warn "The page holds the enable. Close it, hide it, or let the machine sleep"
-  Say  "and the robot is disabled within 400 ms. So is Ctrl-C here."
+  Say  "and the robot is disabled within 400 ms. So does Stop (Ctrl-C here)."
 }
 Say "Tuner X: 127.0.0.1"
 

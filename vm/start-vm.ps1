@@ -254,10 +254,10 @@ if ($vm.Process -and $vm.Health) {
 if ($vm.Process -and -not $vm.Health) {
   Head "bench VM"
   Warn "QEMU is running (pid $($vm.Process.Id)) but the guest is not answering."
-  Warn "It may still be booting. Watch it with:"
-  Say  "  vm\start-vm.ps1 -Status"
+  Warn "It may still be booting. Wait a minute and try again, or watch it:"
+  Say  "  Guest > Status in CANable Bench, or  vm\start-vm.ps1 -Status"
   Say  "  Get-Content '$ConsoleLog' -Tail 20"
-  Say  "If it is wedged:  vm\start-vm.ps1 -Stop"
+  Say  "If it is wedged:  Guest > Shut down the guest, or  vm\start-vm.ps1 -Stop"
   exit 1
 }
 if ($vm.Health -and -not $vm.Process) {
@@ -549,6 +549,7 @@ while ($true) {
     Fail "the guest kernel panicked twice while booting:`n" +
          "          $panic`n`n" +
          "          Twice is not the coin flip the emulated timer usually is. Try:`n" +
+         "            Guest > Reset the guest disk    (in CANable Bench)`n" +
          "            vm\start-vm.ps1 -Reset          throw the guest disk away`n" +
          "            vm\start-vm.ps1 -Smp 2          fewer vCPUs to emulate`n" +
          "          Full console: $ConsoleLog"

@@ -174,7 +174,7 @@ public final class TunerServer {
     System.out.println("");
     System.out.println("   THE BUS IS ARMED. What Tuner X commands will move, with no");
     System.out.println("   Enable to press and no robot code deciding otherwise.");
-    System.out.println("   Ctrl-C here is the disarm.");
+    System.out.println("   Stop (Ctrl-C in a terminal) is the disarm.");
     System.out.println("   ============================================================");
     System.out.println("");
     System.out.flush();

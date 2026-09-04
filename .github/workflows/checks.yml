@@ -68,7 +68,8 @@ jobs:
         run: |
           $bad = 0
           foreach ($f in @('run-bench.ps1', 'install-vscode.ps1', 'lib/Benchd.ps1',
-                           'vm/start-vm.ps1', 'vm/can-relay.ps1', 'tools/build-release.ps1')) {
+                           'vm/start-vm.ps1', 'vm/can-relay.ps1', 'tools/build-release.ps1',
+                           'tools/make-icon.ps1')) {
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
               (Resolve-Path $f), [ref]$null, [ref]$errors) | Out-Null

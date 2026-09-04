@@ -31,7 +31,7 @@
 //   means 3 V, so select a different OpMode when you are done.
 //
 //   Enable is a cheap input. The cheapest other way to move this arm is a controller
-//   handed over to WSL and a trigger deliberately pulled (SETUP.md section 5 also has a
+//   on the browser driver station and a trigger deliberately pulled (SETUP.md section 5 also has a
 //   setJoystickAxis route that needs no pad, but it needs you to write the code first);
 //   this costs one click on the button whose entire job is to be clicked. That is why
 //   the OpMode is named MOVES ARM rather than something tidy - in a dropdown it would

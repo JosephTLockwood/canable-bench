@@ -4,15 +4,19 @@
 
 .DESCRIPTION
   Puts a small extension into WPILib's VS Code so the bench can be run from the
-  Command Palette instead of a terminal:
+  Command Palette:
 
     Ctrl+Shift+P  ->  WPILib: CAN Simulate Robot Code
 
-  Nothing calls this for you - run it once, and again after a WPILib upgrade:
+  The installer runs this for you, and CANable Bench runs it again from
+  Tools > Add the CAN commands to VS Code - which is what to do after a WPILib
+  upgrade. From a terminal:
 
     C:\path\to\canable-bench\install-vscode.ps1
 
-  Safe to re-run - it replaces whatever it installed last time.
+  Safe to re-run - it replaces whatever it installed last time. Exit codes are
+  part of the contract with the two programs that call it: 0 done, 1 failed,
+  2 VS Code is running, 3 no WPILib VS Code found.
 
   WHY IT HAS TO BE RE-RUN AFTER A WPILIB UPGRADE
 
@@ -60,10 +64,15 @@ $ExtVersion = (ConvertFrom-Json -InputObject (
                  Get-Content -LiteralPath (Join-Path $Source 'package.json') -Raw -Encoding UTF8)).version
 if (-not $ExtVersion) { Fail "vscode-ext\package.json has no version field." }
 $ExtFolder  = "$ExtId-$ExtVersion"
+# Exit codes, because the installer and the app call this and act on them:
+#   0  installed (or uninstalled)
+#   1  something went wrong
+#   2  VS Code is running - close it and try again
+#   3  no WPILib VS Code found under -WpilibRoot
 if (-not (Test-Path -LiteralPath $WpilibRoot)) {
   Warn "no WPILib installation found at $WpilibRoot"
-  Say  "Nothing to do. Run the bench from a terminal:  $Bench\run-bench.ps1"
-  exit 0
+  Say  "Nothing to do. The bench still runs from CANable Bench, or run-bench.ps1 in a terminal."
+  exit 3
 }
 
 # One extensions directory per installed WPILib year. Install into all of them:
@@ -75,7 +84,7 @@ $extDirs = @(Get-ChildItem -LiteralPath $WpilibRoot -Directory -ErrorAction Sile
 if ($extDirs.Count -eq 0) {
   Warn "found $WpilibRoot but no <year>\vscode\data\extensions inside it"
   Say  "Is this a WPILib install with its own VS Code? Nothing to do."
-  exit 0
+  exit 3
 }
 
 # A running VS Code owns extensions.json and rewrites it whenever it feels like
@@ -99,7 +108,7 @@ if (@(Get-Process -Name 'Code' -ErrorAction SilentlyContinue).Count -gt 0) {
   Say  "that file and rewrites it from memory. Doing only the first half would"
   Say  "leave the list pointing at a folder that no longer exists, which is a worse"
   Say  "state than the one you started in."
-  exit 1
+  exit 2
 }
 
 function Read-JsonEntries([string]$text) {
@@ -339,4 +348,4 @@ Say "    WPILib: CAN Simulate Robot Code                        run on real hard
 Say "    WPILib: CAN Bench: Tuner X only (no robot code...)      Tuner X, bus armed"
 Say "    WPILib: CAN Bench: Verify the rig (no driver station...)  the smoke test"
 Say ""
-Say "Ctrl-C in that terminal is the clean way to stop the robot."
+Say "Each opens CANable Bench and starts that run; its Stop button is the clean stop."

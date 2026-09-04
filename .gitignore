@@ -10,6 +10,12 @@ __pycache__/
 # Rebuilt from any checkout by tools/build-release.ps1, so it is never committed.
 dist/
 
+# The app, when a developer copies a built one into the checkout to run it from
+# here, and the settings it writes beside itself. Both belong to an install, not
+# to the repository.
+/canable-bench.exe
+bench.settings
+
 # The two large release assets and the things a running VM leaves beside them.
 # None of this can live in git: the guest image is ~800 MB, the trimmed QEMU
 # ~123 MB, and the overlay grows to whatever the guest writes. Both are built by

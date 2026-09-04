@@ -17,15 +17,25 @@ project, and by default operates on the directory you are standing in.
 
 Download **`canable-bench-setup.exe`** from
 [Releases](https://github.com/JosephTLockwood/canable-bench/releases) and run it.
-It unpacks the bench to `%USERPROFILE%\canable-bench`, fetches the guest it runs
-in, and writes a `run-bench.cmd` you double-click every session after that.
+A window asks where to install (`%USERPROFILE%\canable-bench`), which robot
+project you are on, and whether to put **CANable Bench** on the desktop and Start
+menu and add the CAN commands to WPILib's VS Code. It fetches the guest the bench
+runs in, and that is the install.
 
-It is not code-signed, so Windows will show *"Windows protected your PC"* —
-**More info** → **Run anyway**. If the machine refuses it outright instead, that
-is a policy block rather than SmartScreen, and [SETUP.md](SETUP.md) has how to
-tell an AppLocker block from antivirus and what to do about each.
+Every session after that is the **CANable Bench** window: pick the project once,
+press **Run robot code**, and the log streams into the window while Enable and
+the OpMode list open in your browser. **Stop** is the clean stop. The Guest menu
+shows, shuts down or resets the Linux guest, and the Tools menu re-adds the VS
+Code commands after a WPILib upgrade. There is no terminal anywhere in that
+flow, and nothing a student runs is a `.cmd` or a `.ps1`.
 
-From a clone it is one command:
+The installer is not code-signed, so Windows will show *"Windows protected your
+PC"* — **More info** → **Run anyway**. If the machine refuses it outright instead,
+that is a policy block rather than SmartScreen, and [SETUP.md](SETUP.md) has how
+to tell an AppLocker block from antivirus and what to do about each.
+
+From a clone, the same bench runs from a terminal — the window is a front end
+for these scripts, not a replacement for them:
 
 ```powershell
 cd C:\path\to\YourRobotProject
@@ -64,8 +74,21 @@ administrator this bench exists to do without.
 
 ## Commands
 
-`run-bench.ps1` takes `-Project <path>` to work on a project other than the
-current directory.
+In the **CANable Bench** window:
+
+| Button or menu | Purpose |
+|---|---|
+| **Run robot code** | Build on Windows, then run against hardware with the browser driver station. |
+| **Tuner X only** | Tuner X and nothing else: no robot code, bus armed. Asks before arming. |
+| **Verify the rig** | The smoke test. No driver station, no motion. |
+| **Stop** | The clean stop: the JVM runs its shutdown hooks and Phoenix commands neutral. |
+| Advanced options | Bus name, allow a bus mismatch, skip the build, re-extract natives, how long Tuner X stays armed. |
+| Guest ▸ Status / Shut down / Reset | The Linux guest. It stays running between sessions on purpose. |
+| Tools ▸ Add the CAN commands to VS Code | Re-run after a WPILib upgrade. Also: desktop shortcut, open the bench folder. |
+
+The window runs these scripts hidden, and they take the same options from a
+terminal. `run-bench.ps1` takes `-Project <path>` to work on a project other than
+the current directory.
 
 | Command | Purpose |
 |---|---|
@@ -78,6 +101,7 @@ current directory.
 | `vm\start-vm.ps1 -Status` | Is the guest up, and on which ports. |
 | `vm\start-vm.ps1 -Stop` | Shut the guest down. It otherwise stays running. |
 | `install-vscode.ps1` | Add the CAN commands to WPILib's VS Code. Re-run after a WPILib upgrade. |
+| `canable-bench-setup.exe --unattended` | Install with no window, for a room of machines. `--help` lists the switches. |
 
 The guest is meant to **stay running between sessions**: booting it costs about a
 minute under emulation, and everything expensive a session builds lives on its
@@ -86,9 +110,11 @@ disk. Starting the bench twice in a lesson should cost one boot.
 ## Layout
 
 ```
-run-bench.ps1      the launcher, and the only entry point (Windows)
+canable-bench.exe  the window students use. Not in git: built into the installer
+                   by tools/build-release.ps1, and unpacked beside the scripts
+run-bench.ps1      the launcher. The window runs it hidden; a terminal runs it as is
 install-vscode.ps1 puts the CAN commands into WPILib's VS Code
-vscode-ext/        the VS Code extension those commands come from
+vscode-ext/        the VS Code extension those commands come from. They open the app
 SETUP.md           full instructions for a new computer
 lib/
   Benchd.ps1       every call into the guest, over HTTP. Nothing else talks to it
@@ -114,9 +140,12 @@ guest/             everything that runs inside the guest
 reference/
   BenchAuto.java   optional @Autonomous that MOVES a real arm - 3 V for 0.6 s
                    on Enable. Nothing loads it; you copy it in. See SETUP.md.
-tools/             builds the release exe. Not shipped inside it.
-  BenchInstaller.cs    the self-extracting installer
-  build-release.ps1    packs the repo into it and cuts the GitHub release
+tools/             builds the two exes. Not shipped inside them.
+  BenchApp.cs          the CANable Bench window: three buttons, Stop, the log
+  BenchInstaller.cs    the installer window; unpacks the bench and the app
+  BenchCommon.cs       shared by both: settings, shortcuts, the flat look
+  make-icon.ps1        draws the icon at build time
+  build-release.ps1    compiles both, packs the repo into the installer, cuts the release
   check-webds-page.js  asserts BenchDS.java's gamepad mapping against a stub DOM.
                        Optional; needs node, which nothing else here does
 ```
@@ -155,9 +184,11 @@ exe that cannot verify what it downloads. `-CheckOnly` builds one with placehold
 checksums to prove the C# still compiles and the payload is still whole, then
 deletes it — that is what [CI runs](.github/workflows/checks.yml).
 
-There is no toolchain to install: it compiles with the C# compiler that ships
-inside Windows, and takes the payload from `git archive` so the shell scripts keep
-the LF endings `.gitattributes` gives them.
+There is no toolchain to install: both exes compile with the C# compiler that
+ships inside Windows, the icon is drawn with System.Drawing, and the payload comes
+from `git archive` so the shell scripts keep the LF endings `.gitattributes` gives
+them. The app is compiled first and added to that payload, so one installer
+carries everything.
 
 ## Four things that make this work
 

@@ -253,23 +253,39 @@ function Initialize-Bench {
           "          relay, so the bus would come up and stay silent however good the`n" +
           "          wiring is. Nothing can repair it from out here.`n`n" +
           "          Restart the guest - about a minute, and it loses nothing:`n" +
-          "            vm\start-vm.ps1 -Stop`n" +
+          "            Guest > Shut down the guest   (in CANable Bench)`n" +
+          "            vm\start-vm.ps1 -Stop         (from a terminal)`n" +
           "          then run the bench again."
   }
+  # Hidden, with its output in a file. It used to run in a minimised console
+  # window, which was the one terminal a student could still see - and could
+  # close, which would have taken the CAN path down with it (and, because QEMU
+  # never releases a dead relay's connection, kept it down until the guest was
+  # restarted). There is nothing to read in that window during normal use; what
+  # it prints is byte counters, and vm\relay.log has them.
   $relayScript = Join-Path $vmDir 'can-relay.ps1'
-  $relayArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $relayScript + '" -Port ' + $CanPort
+  $relayLog = Join-Path $vmDir 'relay.log'
+  $relayErr = Join-Path $vmDir 'relay-stderr.log'
+  $relayArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $relayScript + '" -Port ' + $CanPort
   try {
     $relay = Start-Process -FilePath 'powershell.exe' -ArgumentList $relayArgs `
-               -PassThru -WindowStyle Minimized
+               -PassThru -WindowStyle Hidden `
+               -RedirectStandardOutput $relayLog -RedirectStandardError $relayErr
   } catch {
     throw "could not start the CAN relay: $($_.Exception.Message)"
   }
-  # A moment to fail loudly, rather than discovering an empty bus later.
+  # A moment to fail loudly, rather than discovering an empty bus later. The
+  # relay's own message - no CANable found, the port is busy - is in its log,
+  # so read that back rather than sending anyone to run it by hand.
   Start-Sleep -Seconds 2
   if ($relay.HasExited) {
-    throw "the CAN relay stopped immediately.`n" +
-          "          Run it by hand to see why:  $relayScript"
+    $why = ''
+    try { $why = ((Get-Content -LiteralPath $relayLog -Raw -ErrorAction Stop) -split "`n" |
+                  Where-Object { $_ -match '\S' } | Select-Object -Last 6) -join "`n          " } catch { }
+    if (-not $why) { $why = "nothing in $relayLog" }
+    throw "the CAN relay stopped immediately:`n          $why"
   }
+  Write-Host "   [ok]   CAN relay started (pid $($relay.Id)); its log is $relayLog" -ForegroundColor Green
 }
 
 # --------------------------------------------------------------- the project ---

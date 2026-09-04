@@ -403,10 +403,10 @@ if ! flock -n 9; then
           Java on this bench right now:
 $HOLDER
 
-          Ctrl-C the terminal that session is running in, then start this one
-          again. Closing its browser tab is not enough: that disables the robot
-          within 400 ms, which is the safe half, but the JVM keeps running and
-          keeps holding this lock.
+          Press Stop in the CANable Bench window that session is running in (or
+          Ctrl-C its terminal), then start this one again. Closing its browser
+          tab is not enough: that disables the robot within 400 ms, which is the
+          safe half, but the JVM keeps running and keeps holding this lock.
 
           If there is no such window - the terminal was closed and the process
           was orphaned - stop it by pid, from PowerShell:
@@ -485,11 +485,11 @@ info "cwd: $RUNDIR"
 echo ""
 if [ "$MODE" = "tuner" ]; then
   echo "   Tuner X: connect to 127.0.0.1, then Control -> ENABLED to drive a device"
-  echo "   Ctrl-C here disarms the bus"
+  echo "   Stop (Ctrl-C in a terminal) disarms the bus"
 elif [ "$MODE" = "webds" ]; then
   echo "   Driver station: http://127.0.0.1:$WEBDS_PORT/  (Enable, OpMode, gamepads)"
   echo "   Tuner X: connect to 127.0.0.1 while this is running"
-  echo "   Ctrl-C here stops the robot program and disables"
+  echo "   Stop (Ctrl-C in a terminal) stops the robot program and disables"
 else
   echo "   No driver station in this mode, so nothing can enable the robot:"
   echo "   it opens the real bus, reports, and moves nothing."

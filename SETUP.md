@@ -46,12 +46,14 @@ Nothing above needs elevation, and nothing the bench does at runtime asks for it
 
 ### A note on running the scripts
 
-If you cloned with `git`, nothing here applies. If you downloaded a ZIP from
-GitHub, every file inside arrives marked as coming from the internet, and
-PowerShell's default execution policy refuses to run unsigned `.ps1` files at all
-— `run-bench.ps1` fails with *"running scripts is disabled on this system"*
-before it does anything. Either use the [installer](#3-install-it-once), which
-side-steps both, or unblock the folder once:
+If you used the installer, nothing here applies: the **CANable Bench** window
+runs the scripts for you, hidden, and nobody types a command. If you cloned with
+`git`, nothing here applies either. If you downloaded a ZIP from GitHub, every
+file inside arrives marked as coming from the internet, and PowerShell's default
+execution policy refuses to run unsigned `.ps1` files at all — `run-bench.ps1`
+fails with *"running scripts is disabled on this system"* before it does
+anything. Either use the [installer](#3-install-it-once), which side-steps both,
+or unblock the folder once:
 
 ```powershell
 Get-ChildItem -Recurse C:\path\to\canable-bench | Unblock-File
@@ -100,16 +102,27 @@ power — fix that before blaming anything else.
 
 Download **`canable-bench-setup.exe`** from
 [Releases](https://github.com/JosephTLockwood/canable-bench/releases) and run it.
-It unpacks the bench to `%USERPROFILE%\canable-bench`, asks which robot project
-you are working on (or uses the folder you ran it from), fetches the guest, and
-writes a `run-bench.cmd` you double-click every session after that.
+A window opens with everything on one page:
+
+| Field | What it does |
+|---|---|
+| **Robot project** | The folder with `build.gradle` in it. Optional — the app asks the first time if you leave it empty. |
+| **Install to** | `%USERPROFILE%\canable-bench` by default. A local drive; see below. |
+| **Shortcut on the desktop**, **Start menu** | Both ticked. They point at **CANable Bench**, the window you use every session. |
+| **Add the CAN commands to WPILib's VS Code** | Ticked when it finds WPILib at `C:\Users\Public\wpilib`. Press *Change* if yours is elsewhere. If VS Code is open it asks you to close it, or to skip and do it later from the app's Tools menu. |
+| **No internet here** | Take `bench.qcow2` and `qemu.zip` from a folder or memory stick instead of downloading. The checksum applies either way. |
+
+Press **Install**. It unpacks the bench and the app, fetches the guest, writes
+the shortcuts, adds the VS Code commands, and offers to open CANable Bench. There
+is no `.cmd` and no terminal, then or later.
+
+For a room full of machines, the same installer runs with no window:
 
 ```powershell
-canable-bench-setup.exe                                  # asks for the project
-canable-bench-setup.exe --project C:\path\to\YourRobot   # or tell it
-canable-bench-setup.exe --dir D:\tools\canable-bench     # unpack elsewhere
-canable-bench-setup.exe --assets D:\                     # take the two big files from a stick
-canable-bench-setup.exe --extract-only                   # unpack and stop, fetch nothing
+canable-bench-setup.exe --unattended --project C:\path\to\YourRobot
+canable-bench-setup.exe --unattended --assets D:\           # the two big files from a stick
+canable-bench-setup.exe --unattended --dir D:\tools\canable-bench --no-vscode
+canable-bench-setup.exe --help                              # every switch
 ```
 
 **Windows will say "Windows protected your PC."** The executable is not
@@ -129,8 +142,13 @@ way.
 install directory and QEMU writes to it constantly for the whole session; on a
 network share that is slow enough to look broken and, on a disconnect, corrupts
 the disk under a running guest. The installer refuses a UNC path for that reason.
-Nothing about it needs to be in your profile, though — `--dir` puts it anywhere
-local.
+Nothing about it needs to be in your profile, though — *Install to* (or `--dir`)
+puts it anywhere local.
+
+**Upgrading** is running the new installer over the old folder. It overwrites the
+bench's own files and leaves the guest image, the guest's disk, QEMU and your
+settings alone, so an upgrade does not cost the twelve-minute native extraction
+again. Close CANable Bench first; the installer says so if you have not.
 
 ### Or from a clone
 
@@ -185,16 +203,24 @@ terminal wondering. [Below](#the-natives-problem-and-what-it-costs) is why.
 
 ## 4. Run it (every session)
 
+Open **CANable Bench** — the desktop shortcut, the Start menu, or
+`canable-bench.exe` in the bench folder — check the robot project at the top,
+and press **Run robot code**. From a clone, the same thing from a terminal is:
+
 ```powershell
 C:\path\to\canable-bench\run-bench.ps1
 ```
 
-or double-click the `run-bench.cmd` the installer left next to the bench.
+Either way that starts the guest if it is not already up, starts the relay
+between the CANable's COM port and the guest, brings up the bus, builds this
+project **on Windows** with your own Gradle, pushes the resulting jar into the
+guest, launches it, and opens the driver station in your browser. The window
+streams the same log the terminal would have shown, with a status line above the
+buttons saying which of those steps it is on, and **Stop** ends the session the
+way Ctrl-C does — see [how to stop](#how-to-stop-the-robot-and-what-happens-if-it-stops-badly).
 
-That starts the guest if it is not already up, starts the relay between the
-CANable's COM port and the guest, brings up the bus, builds this project **on
-Windows** with your own Gradle, pushes the resulting jar into the guest, launches
-it, and opens the driver station in your browser.
+The window's three buttons and its **Advanced options** cover every flag below;
+you only need the flags from a terminal.
 
 Nothing but the jar crosses over. There is no copy of your source inside Linux
 and no second Gradle build, so the code that runs is exactly the code you just
@@ -268,7 +294,8 @@ Three separate things stop a motor here, and only the first is code:
 2. the Phoenix enable lease — `Unmanaged.feedEnable` is good for 100 ms, so
    anything that stops the process at all takes the actuators down within a tenth
    of a second, with no Java needing to run;
-3. Ctrl-C in the terminal, which disables whatever the browser thinks.
+3. Stop in CANable Bench (Ctrl-C in a terminal), which disables whatever the
+   browser thinks.
 
 Enable is **owned**: whichever page most recently pressed it holds it, and
 heartbeats from any other tab are ignored, so a forgotten second tab cannot keep a
@@ -464,11 +491,16 @@ The guest is left **running between sessions** on purpose. Booting costs about a
 minute under emulation and everything expensive a session builds lives on its
 disk, so starting the bench twice in a lesson should cost one boot.
 
+The **Guest** menu in CANable Bench has the three things you can do to it, and
+from a terminal they are:
+
 ```powershell
-vm\start-vm.ps1 -Status     # what is running, and on which ports
-vm\start-vm.ps1 -Stop       # shut the guest down, and stop the CAN relay with it
-vm\start-vm.ps1 -Reset      # throw its disk away and start again
+vm\start-vm.ps1 -Status     # Guest > Status: what is running, and on which ports
+vm\start-vm.ps1 -Stop       # Guest > Shut down: the guest, and the CAN relay with it
+vm\start-vm.ps1 -Reset      # Guest > Reset the guest disk: throw its disk away
 ```
+
+The window asks before the second and third, and says what the reset costs.
 
 `-Reset` is cheap because the published image is never written to: the guest
 writes to a copy-on-write overlay (`vm\disk.qcow2`) layered over it, so resetting
@@ -484,10 +516,10 @@ rather than restarting it, and only `-Stop` kills one. If the launcher ever says
 the CAN path is stuck, that is what it found, and `vm\start-vm.ps1 -Stop` followed
 by a fresh run is the fix.
 
-### From inside VS Code, without a terminal
+### From inside VS Code
 
-`install-vscode.ps1` adds three commands to WPILib's VS Code, next to the ones
-you already use. Press **Ctrl+Shift+P** and type "CAN":
+The installer adds three commands to WPILib's VS Code, next to the ones you
+already use. Press **Ctrl+Shift+P** and type "CAN":
 
 | Command | What it does |
 |---|---|
@@ -495,21 +527,17 @@ you already use. Press **Ctrl+Shift+P** and type "CAN":
 | `WPILib: CAN Bench: Tuner X only (no robot code, bus armed)` | Tuner X with nothing of yours running — and the bus armed |
 | `WPILib: CAN Bench: Verify the rig (no driver station, no motion)` | The smoke test |
 
-Each opens a terminal and runs `run-bench.ps1` on the folder you have open, so
-nobody has to type a path or a bus name. **Ctrl-C in that terminal is the clean
-way to stop the robot** — see [the note below](#how-to-stop-the-robot-and-what-happens-if-it-stops-badly)
-on why that matters more than closing the tab.
-
-Nothing installs this for you. Run it once:
-
-```powershell
-C:\path\to\canable-bench\install-vscode.ps1
-```
+Each opens **CANable Bench** on the folder you have open and starts that run, so
+nobody has to type a path or a bus name, and the Stop button is where it always
+is. (From a bare clone with no `canable-bench.exe`, they fall back to a terminal
+running `run-bench.ps1`, where Ctrl-C is the stop.)
 
 WPILib ships VS Code in *portable* mode, which means its extensions live inside
 the WPILib install rather than your user profile. A new WPILib version is a new,
-empty extensions folder, so **re-run this after upgrading WPILib**. Close VS Code
-first — it owns its extension list and will overwrite changes made underneath it.
+empty extensions folder, so **after upgrading WPILib**, close VS Code and use
+**Tools ▸ Add the CAN commands to VS Code** in CANable Bench. The installer runs
+the same step and skips it, with a note, if VS Code is open at the time. From a
+terminal it is `install-vscode.ps1`.
 
 ### The one file here that moves a motor: `reference/BenchAuto.java`
 
@@ -659,8 +687,8 @@ C:\path\to\canable-bench\run-bench.ps1 -TunerOnly
 This is the CANivore-on-a-desk workflow. Nothing of yours is built and nothing of
 yours runs: the bench brings the bus up, starts the diagnostics server, and holds
 the actuator enable itself, so **Tuner X's Control tab can drive a device with no
-Enable to press anywhere.** Ctrl-C stops it, and it stops itself after 30 minutes
-(`-ArmMinutes`).
+Enable to press anywhere.** Stop ends it, and it stops itself after 30 minutes
+(*Tuner X armed for* under Advanced options, or `-ArmMinutes`).
 
 **Why that works, since it is the thing everyone assumes needs a Driver Station.**
 CTRE actuators switch their output off unless they keep receiving an enable
@@ -753,11 +781,11 @@ output down within a tenth of a second, without needing any code of ours to run.
 | `the robot program never started` | `run-robot.sh` stopped before it launched java. The `[FAIL]` line above it says why, usually stale natives or a half-swapped overlay. |
 | `hit its ...s backstop` | Staging (the ~250 MB native copy) did not finish in time, so the robot was cut off rather than given its window. A slow or busy machine, not a broken robot. Re-run; if it repeats, give staging a bigger allowance in `run-bench.ps1`. |
 | `JNI ABI mismatch` | A Phoenix upgrade broke the drop-in assumption. **Stop and investigate** — do not work around it. |
-| `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Ctrl-C the other terminal, then retry. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
+| `another bench session already owns ...` | A second `run-bench.ps1` while the first is still up. Both stage the same shared library directory, and the second would rewrite ~255 MB of `.so` files underneath the first one's running JVM. Stop the other session, then retry. There is no file to delete — the lock is held by the running process itself and the kernel drops it the moment that process dies, however it dies, so it is never stale. |
 | `hardware native missing: ...PhoenixTools...` | The CTRE tools archive did not extract. `-RefreshNatives` re-fetches it; the harness refuses to launch half-swapped rather than run on a mixed library set. |
 | `no javac in ...` | `-TunerOnly` compiles `TunerServer.java` at launch, so it needs a JDK. The guest image ships one; if this appears, the image is not the one this checkout expects. |
 | `no jar in build\libs to take Phoenix and WPILib from` | `-TunerOnly` runs no robot code but still borrows Phoenix and WPILib from your shadow jar, because that is the copy known to match the natives. Any jar will do, however old: `.\gradlew.bat shadowJar` once. |
-| The driver station page is blank or will not load | It is served from inside the guest on 5809. Give it the ten seconds the launcher warns about; if it never comes, the log tail in the terminal says whether the JVM started. |
+| The driver station page is blank or will not load | It is served from inside the guest on 5809. Give it the ten seconds the launcher warns about; if it never comes, the end of the log in the window says whether the JVM started. |
 | No gamepad on the page | Press a button on it. Browsers hide a gamepad until it is used. If it still does not appear, it is not in XInput mode. |
 | The right stick drives the triggers | The layout dropdown. Your code imports `Gamepad`, not `NiDsXboxController`. [The trap](#the-gamepads-and-the-trap-in-them). |
 | Motor will not move | The robot is disabled. Press **Enable** on the page — and check the page is *visible*, because a hidden tab disables deliberately. |
@@ -957,13 +985,16 @@ carrying a whole emulated operating system around to get it.
 
 ### How to stop the robot, and what happens if it stops badly
 
-**Ctrl-C in the terminal.** That is the clean stop: the JVM runs its shutdown
-hooks, Phoenix commands neutral and closes the bus, and the harness's own cleanup
-runs after it.
+**The Stop button in CANable Bench, or Ctrl-C in a terminal.** That is the clean
+stop: the JVM runs its shutdown hooks, Phoenix commands neutral and closes the
+bus, and the harness's own cleanup runs after it. The two are the same act — the
+button asks the guest to end the session exactly as Ctrl-C's cleanup did, and
+only if the script is somewhere with no session to end (a Windows build, a guest
+still booting) does it stop the script itself. Closing the window asks first.
 
 Closing the browser tab is *safe* but is not the same act. It stops the heartbeat,
 which disables the robot inside 400 ms and centres every joystick — so nothing is
-moving — but the robot program is still running and the bus is still open. Ctrl-C
+moving — but the robot program is still running and the bus is still open. Stop
 is what ends the session.
 
 That distinction matters for more than tidiness. **A crash runs no shutdown

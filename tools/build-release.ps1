@@ -1,27 +1,31 @@
 <#
 .SYNOPSIS
-  Builds canable-bench-setup.exe - the self-extracting installer.
+  Builds canable-bench-setup.exe - the installer - and canable-bench.exe, the app
+  it installs.
 
 .DESCRIPTION
-  Packs the tracked contents of this repository into a ZIP, embeds it in a small
-  .NET console application, and writes a single executable to dist\.
+  Packs the tracked contents of this repository into a ZIP, adds the compiled app
+  to it, embeds that in a small .NET installer, and writes both executables to
+  dist\.
 
     .\tools\build-release.ps1                  build from HEAD
-    .\tools\build-release.ps1 -Version v0.3.0  stamp a version into it
+    .\tools\build-release.ps1 -Version v0.4.0  stamp a version into it
     .\tools\build-release.ps1 -Publish         also cut the GitHub release
 
   It compiles with the C# compiler that ships inside Windows
   (%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe), so building a release
-  needs no SDK, no NuGet and no toolchain install - only a checkout and git.
+  needs no SDK, no NuGet and no toolchain install - only a checkout and git. The
+  icon is drawn by tools\make-icon.ps1 at build time for the same reason.
 
-  THE EXE IS NOT CODE-SIGNED. SmartScreen will show "Windows protected your PC"
-  on a fresh download, and the user has to click "More info" -> "Run anyway".
-  Signing needs a certificate this project does not have; the alternative was to
-  ship no executable at all.
+  THE EXES ARE NOT CODE-SIGNED. SmartScreen will show "Windows protected your PC"
+  on a fresh download of the installer, and the user has to click "More info" ->
+  "Run anyway". Signing needs a certificate this project does not have; the
+  alternative was to ship no executable at all. The app the installer unpacks
+  carries no mark-of-the-web, so it opens without that dialog.
 #>
 [CmdletBinding()]
 param(
-  # Stamped into the exe and used as the release tag. Defaults to a dev build.
+  # Stamped into both exes and used as the release tag. Defaults to a dev build.
   [string]$Version = '',
   # Build from the working tree instead of HEAD. For testing an unpushed change.
   [switch]$Dirty,
@@ -156,21 +160,26 @@ git -C $Repo archive --format=zip --output="$zip" $tree `
     ':(exclude)vm/prototype' ':(exclude)vm/*.sh'
 if ($LASTEXITCODE -ne 0) { Fail "git archive failed" }
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
-try {
-  $entries = @($archive.Entries | Where-Object { $_.Name })
-  $names   = $entries | ForEach-Object { $_.FullName }
-} finally { $archive.Dispose() }
+
+function Get-ZipNames([string]$path) {
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($path)
+  try { return @($archive.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName }) }
+  finally { $archive.Dispose() }
+}
+$names = Get-ZipNames $zip
 
 # BenchDS.java and TunerServer.java are on this list for the same reason the shell
 # scripts are: both are compiled at LAUNCH, from source, so a payload missing one
 # builds, installs and runs perfectly until somebody asks for that mode - and then
-# fails on the bench rather than here.
-foreach ($need in @('run-bench.ps1', 'lib/Benchd.ps1', 'guest/bench-up.sh',
+# fails on the bench rather than here. install-vscode.ps1 and vscode-ext/ are what
+# the installer's "add the CAN commands to VS Code" step runs.
+foreach ($need in @('run-bench.ps1', 'install-vscode.ps1', 'lib/Benchd.ps1', 'guest/bench-up.sh',
                     'guest/stage.sh', 'guest/natives.sh', 'guest/benchd.py',
                     'guest/run-robot.sh', 'guest/BenchDS.java', 'guest/TunerServer.java',
-                    'vm/start-vm.ps1', 'vm/can-relay.ps1')) {
+                    'vm/start-vm.ps1', 'vm/can-relay.ps1',
+                    'vscode-ext/extension.js', 'vscode-ext/package.json')) {
   if ($names -notcontains $need) { Fail "payload is missing $need - check the archive excludes" }
 }
 # Nothing from vm/prototype, ever. It carries absolute paths from the session that
@@ -178,11 +187,7 @@ foreach ($need in @('run-bench.ps1', 'lib/Benchd.ps1', 'guest/bench-up.sh',
 # in a directory that has nothing to do with them.
 $proto = @($names | Where-Object { $_ -like 'vm/prototype/*' })
 if ($proto.Count -gt 0) { Fail "the payload contains $($proto.Count) file(s) from vm/prototype - fix the excludes" }
-# There are no prebuilt kernel modules to check for any more, and their absence is
-# the point: they existed because WSL's kernel ships no slcan, vcan or can-dev and
-# rebuilds /lib/modules on every boot. The guest image installs
-# linux-modules-extra once, under KVM, for every machine that will ever run it.
-Ok "$($entries.Count) files, $([math]::Round((Get-Item $zip).Length / 1KB)) KB"
+Ok "$($names.Count) tracked files, $([math]::Round((Get-Item $zip).Length / 1KB)) KB"
 
 # --------------------------------------------------------------- compile ----
 Head "compile"
@@ -195,8 +200,6 @@ if (-not (Test-Path -LiteralPath $csc)) {
   Fail "no C# compiler found under $env:WINDIR\Microsoft.NET. Is .NET Framework 4 present?"
 }
 Ok (Split-Path -Leaf $csc)
-
-$src = Join-Path $PSScriptRoot 'BenchInstaller.cs'
 
 # --- the school edition's two large assets ----------------------------------
 # Hashed HERE, on this side, from the very files that will be uploaded. The
@@ -226,7 +229,7 @@ if ($VmAssets) {
   # Placeholders that cannot match anything. The exe built from them compiles,
   # stamps and extracts, and refuses to install - which is exactly what a
   # compile check should produce.
-  Warn "-CheckOnly: stamping placeholder checksums. The exe will NOT be usable."
+  Warn "-CheckOnly: stamping placeholder checksums. The installer will NOT be usable."
   $imageSha = ('0' * 64)
   $qemuSha  = ('0' * 64)
 } else {
@@ -243,14 +246,22 @@ if ($VmAssets) {
           To check only that this still compiles:  -CheckOnly"
 }
 
-# The URLs the vm installer will fetch from. They point at the release this build
+# The URLs the installer will fetch from. They point at the release this build
 # is FOR, which is why the exe has to be rebuilt per version rather than reused:
 # an installer stamped with last release's URL would download last release's
 # image and then fail its own checksum.
 $assetBase = "https://github.com/$Slug/releases/download/$Version"
 
-function Build-Installer([string]$outName) {
-  $staged = Join-Path $dist 'BenchInstaller.stamped.cs'
+# The icon, drawn fresh. Both exes carry it, and the desktop shortcut shows it.
+$icon = Join-Path $dist 'canable.ico'
+& (Join-Path $PSScriptRoot 'make-icon.ps1') -Out $icon
+if (-not (Test-Path -LiteralPath $icon)) { Fail "make-icon.ps1 produced no icon" }
+
+function Stamp-Source([string]$name) {
+  # Every __PLACEHOLDER__ replaced, into a staged copy beside dist\, so the
+  # tracked source never carries a version.
+  $src = Join-Path $PSScriptRoot $name
+  $staged = Join-Path $dist ($name -replace '\.cs$', '.stamped.cs')
   (Get-Content -LiteralPath $src -Raw).
     Replace('__VERSION__',   $Version).
     Replace('__COMMIT__',    $commit).
@@ -258,46 +269,70 @@ function Build-Installer([string]$outName) {
     Replace('__IMAGE_SHA__', $imageSha).
     Replace('__QEMU_URL__',  "$assetBase/qemu.zip").
     Replace('__QEMU_SHA__',  $qemuSha) | Set-Content -LiteralPath $staged -Encoding UTF8
+  return $staged
+}
 
+$common = Stamp-Source 'BenchCommon.cs'
+
+function Compile([string]$outName, [string[]]$sources, [string[]]$references, [string]$resource) {
   $out = Join-Path $dist $outName
   Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-
-  # /resource: the ZIP becomes a manifest resource named payload.zip, which is the
-  # name Installer.Extract asks for. Keep the two in step.
-  & $csc /nologo /target:exe /platform:anycpu /optimize+ `
-         "/out:$out" `
-         "/resource:$zip,payload.zip" `
-         /reference:System.dll `
-         /reference:System.Net.dll `
-         /reference:System.IO.Compression.dll `
-         /reference:System.IO.Compression.FileSystem.dll `
-         /reference:System.Windows.Forms.dll `
-         "$staged"
-  if ($LASTEXITCODE -ne 0) { Fail "compile failed" }
-  Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+  # /target:winexe for both: a double-click opens a window and no console. Their
+  # --version and --help borrow the parent's console when run from one.
+  $cscArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+',
+               "/out:$out", "/win32icon:$icon")
+  if ($resource) {
+    # /resource: the ZIP becomes a manifest resource named payload.zip, which is
+    # the name Installer.Extract asks for. Keep the two in step.
+    $cscArgs += "/resource:$resource,payload.zip"
+  }
+  foreach ($r in $references) { $cscArgs += "/reference:$r" }
+  $cscArgs += $sources
+  & $csc @cscArgs
+  if ($LASTEXITCODE -ne 0) { Fail "compile of $outName failed" }
   Ok "$out ($([math]::Round((Get-Item $out).Length / 1KB)) KB)"
   return $out
 }
 
-$exe = Build-Installer 'canable-bench-setup.exe' 
+# 1. The app. It goes INTO the payload, so it is built first.
+$appSrc = Stamp-Source 'BenchApp.cs'
+$app = Compile 'canable-bench.exe' @($common, $appSrc) `
+         @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Management.dll') $null
+
+$archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Update)
+try {
+  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $app, 'canable-bench.exe',
+      [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+} finally { $archive.Dispose() }
+Ok "canable-bench.exe added to the payload ($([math]::Round((Get-Item $zip).Length / 1KB)) KB)"
+
+# 2. The installer, carrying the payload.
+$installerSrc = Stamp-Source 'BenchInstaller.cs'
+$exe = Compile 'canable-bench-setup.exe' @($common, $installerSrc) `
+         @('System.dll', 'System.Core.dll', 'System.Net.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+           'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll') $zip
+
+Remove-Item -LiteralPath $common, $appSrc, $installerSrc -Force -ErrorAction SilentlyContinue
 
 # ------------------------------------------------------------ smoke test ----
 Head "smoke test"
 
-# --version proves the assembly loads, the stamp took, and (because the resource
-# is embedded in the same file) that the exe is not truncated. Cheap, and it has
-# caught a bad /resource path before now.
-$reported = (& $exe --version 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) { Fail "the built exe did not run: $reported" }
-if ($reported -notmatch [regex]::Escape($Version)) { Fail "version stamp did not take: $reported" }
-Ok $reported
+# --version proves each assembly loads, the stamp took, and (because the resource
+# is embedded in the same file) that the installer is not truncated. Piped, so
+# PowerShell waits for a windowed exe and captures what it writes.
+foreach ($built in @($app, $exe)) {
+  $reported = (& $built --version | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) { Fail "$(Split-Path -Leaf $built) did not run: $reported" }
+  if ($reported -notmatch [regex]::Escape($Version)) { Fail "version stamp did not take in $(Split-Path -Leaf $built): $reported" }
+  Ok "$(Split-Path -Leaf $built): $reported"
+}
 # --help is the one place the stamped text is visible without running an install,
 # so it is worth checking every placeholder really got substituted. An exe built
 # from an unsubstituted template compiles and runs perfectly well, and then fails
 # an install several minutes in with a message about a checksum.
-$help = (& $exe --help 2>&1 | Out-String)
-if ($help -match '__[A-Z_]+__') { Fail "the exe has an unsubstituted __TEMPLATE__ in it" }
-if ($help -notmatch 'no Hyper-V, no administrator') { Fail "the exe's help text is not the one this build expects" }
+$help = (& $exe --help | Out-String)
+if ($help -match '__[A-Z_]+__') { Fail "the installer has an unsubstituted __TEMPLATE__ in it" }
+if ($help -notmatch 'no Hyper-V, no administrator') { Fail "the installer's help text is not the one this build expects" }
 Ok "help text stamped, asset checksums embedded"
 
 # Unpack into a scratch directory and confirm the bench really came out whole.
@@ -305,16 +340,19 @@ $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("canable-bench-probe-" + [
 try {
   & $exe --extract-only --dir $probe | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "--extract-only failed" }
-  foreach ($need in @('run-bench.ps1', 'lib\Benchd.ps1', 'guest\bench-up.sh',
-                      'guest\natives.sh', 'guest\benchd.py', 'guest\run-robot.sh',
+  foreach ($need in @('run-bench.ps1', 'install-vscode.ps1', 'canable-bench.exe', 'lib\Benchd.ps1',
+                      'guest\bench-up.sh', 'guest\natives.sh', 'guest\benchd.py', 'guest\run-robot.sh',
                       'guest\BenchDS.java', 'guest\TunerServer.java',
-                      'vm\start-vm.ps1', 'vm\can-relay.ps1')) {
+                      'vm\start-vm.ps1', 'vm\can-relay.ps1', 'vscode-ext\extension.js')) {
     if (-not (Test-Path -LiteralPath (Join-Path $probe $need))) { Fail "extracted bench is missing $need" }
   }
   # The one thing a Windows ZIP round-trip is most likely to have broken.
   $shebang = [System.IO.File]::ReadAllBytes((Join-Path $probe 'guest\bench-up.sh'))[0..40]
   if ($shebang -contains 13) { Fail "guest\bench-up.sh came out with CRLF line endings - the guest will not run it" }
-  Ok "extracted cleanly, shell scripts are LF"
+  # And the app that came out of the payload runs.
+  $inner = (& (Join-Path $probe 'canable-bench.exe') --version | Out-String).Trim()
+  if ($inner -notmatch [regex]::Escape($Version)) { Fail "the canable-bench.exe inside the payload did not run: $inner" }
+  Ok "extracted cleanly, shell scripts are LF, the unpacked app runs"
 } finally {
   Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -327,18 +365,20 @@ Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 # text in the workflow.
 $notes = Join-Path $dist 'release-notes.md'
 @"
-Download **canable-bench-setup.exe** below and run it. It unpacks the bench to
-``%USERPROFILE%\canable-bench``, fetches the Linux guest it runs in, and writes
-a ``run-bench.cmd`` you double-click every session after that. It asks for your
-robot project with a file dialog if you did not start from inside one.
+Download **canable-bench-setup.exe** below and run it. A window asks where to
+install (``%USERPROFILE%\canable-bench`` by default), which robot project you are
+on, and whether to put **CANable Bench** on your desktop and Start menu and add
+the CAN commands to WPILib's VS Code. It fetches the Linux guest, and you are
+done: open CANable Bench, plug the CANable in, press **Run robot code**.
 
-**Nothing is installed and nothing is elevated.** No WSL, no Hyper-V, no driver,
-no service, no administrator at any point - which is the whole reason this exists.
-The bench runs inside a Linux guest under QEMU in pure software emulation, and the
-CANable stays a COM port on Windows' own in-box driver. Enable, the OpMode list,
-the live log and the gamepads open in your browser.
+**Nothing is installed system-wide and nothing is elevated.** No WSL, no Hyper-V,
+no driver, no service, no administrator at any point - which is the whole reason
+this exists. The bench runs inside a Linux guest under QEMU in pure software
+emulation, and the CANable stays a COM port on Windows' own in-box driver. Enable,
+the OpMode list, the live log and the gamepads open in your browser; the app has
+the Stop button and manages the guest. No terminal.
 
-The executable is **not code-signed**, so Windows will show *"Windows protected
+The installer is **not code-signed**, so Windows will show *"Windows protected
 your PC"*. Click **More info** then **Run anyway**. If your machine refuses it
 outright instead, that is a policy block rather than SmartScreen - SETUP.md has
 how to tell an AppLocker block from antivirus, and what to do about each.
@@ -360,8 +400,8 @@ how to tell an AppLocker block from antivirus, and what to do about each.
 
 Both are checked against a SHA-256 built into the exe, so a truncated or
 substituted download stops rather than becoming a guest that behaves oddly. For a
-room with no internet, put the two files on a memory stick and pass
-``--assets D:\``.
+room with no internet, put the two files on a memory stick and tick the offline
+option in the installer (or pass ``--assets D:\`` to ``--unattended``).
 
 ### What to expect
 
@@ -381,13 +421,14 @@ if ($CheckOnly) {
   # Deleted, not left lying about. It compiles, it runs, it prints a version, and
   # it will refuse to install anything because its checksums are sixty-four
   # zeroes - so the one thing it must never do is get mistaken for a release and
-  # handed to somebody. Everything worth knowing from this build has already been
-  # printed above.
+  # handed to somebody. The app is kept: it has no checksums in it and is what
+  # a developer runs against a checkout.
   Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
   Write-Host ""
   Write-Host "########################################################" -ForegroundColor Green
-  Write-Host "#  -CheckOnly: it compiles, the payload is whole, and the"  -ForegroundColor Green
-  Write-Host "#  exe has been deleted because it cannot verify a download."  -ForegroundColor Green
+  Write-Host "#  -CheckOnly: both compile, the payload is whole, and the"  -ForegroundColor Green
+  Write-Host "#  installer has been deleted because it cannot verify a"    -ForegroundColor Green
+  Write-Host "#  download. dist\canable-bench.exe is kept."                 -ForegroundColor Green
   Write-Host "#"                                                       -ForegroundColor Green
   Write-Host "#  For a real one, build the guest first (needs /dev/kvm):" -ForegroundColor Green
   Write-Host "#     sudo vm/build-image.sh"                            -ForegroundColor Green
@@ -401,6 +442,7 @@ if (-not $Publish) {
   Write-Host ""
   Write-Host "########################################################" -ForegroundColor Green
   Write-Host "#  built $exe"                                            -ForegroundColor Green
+  Write-Host "#  and   $app"                                            -ForegroundColor Green
   if ($vmAssetFiles.Count) {
     Write-Host "#  and will upload bench.qcow2 and qemu.zip with it"     -ForegroundColor Green
   }
@@ -414,15 +456,16 @@ if (-not $Publish) {
 
 Head "publish"
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "gh is not on PATH - install the GitHub CLI, or upload $exe by hand" }
-if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -Version, e.g. -Version v0.3.0" }
+if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -Version, e.g. -Version v0.4.0" }
 if ($CheckOnly) { Fail "-CheckOnly builds an exe with placeholder checksums. It cannot be published." }
 
 # Order matters, and it is the one thing in this section worth getting right. The
-# vm installer downloads bench.qcow2 and qemu.zip from THIS release, so those two
+# installer downloads bench.qcow2 and qemu.zip from THIS release, so those two
 # have to be uploaded before anybody can run the exe that wants them - and the exe
 # is what people see first. Uploading everything in one `gh` call makes the whole
 # release appear at once instead of leaving a window in which the installer is
-# downloadable and the thing it needs is not.
+# downloadable and the thing it needs is not. The app is inside the installer
+# and is not uploaded on its own.
 $upload = @($exe) + $vmAssetFiles
 
 gh release view $Version --repo $Slug 2>$null | Out-Null

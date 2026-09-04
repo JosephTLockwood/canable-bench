@@ -1,8 +1,8 @@
 {
   "name": "canable-bench",
   "displayName": "CANable Bench",
-  "description": "Run robot code against real CTRE hardware over a CANable adapter, from inside VS Code.",
-  "version": "0.3.0",
+  "description": "Run robot code against real CTRE hardware over a CANable adapter, from inside VS Code. Opens the CANable Bench app.",
+  "version": "0.4.0",
   "publisher": "canable-bench",
   "license": "MIT",
   "engines": {
@@ -39,7 +39,7 @@
         "canableBench.path": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Folder containing `run-bench.ps1`. Leave empty to use the path recorded when the bench installed this extension (`bench-path.txt` beside the extension). Set it only if you moved the bench."
+          "markdownDescription": "Folder containing `canable-bench.exe` and `run-bench.ps1`. Leave empty to use the path recorded when the bench installed this extension (`bench-path.txt` beside the extension). Set it only if you moved the bench."
         }
       }
     }
