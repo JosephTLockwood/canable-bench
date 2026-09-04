@@ -13,3 +13,30 @@ __pycache__/
 # Release build output: the payload zip, the stamped source, and the exe itself.
 # Rebuilt from any checkout by tools/build-release.ps1, so it is never committed.
 dist/
+
+# The school-computer edition's two large assets and the things a running VM
+# leaves beside them. None of this can live in git: the guest image is ~800 MB,
+# the trimmed QEMU ~123 MB, and the overlay grows to whatever the guest writes.
+# Both are built by vm/build-image.sh and vm/trim-qemu.sh and published as
+# release assets, verified by SHA-256 on the way in.
+vm/qemu/
+vm/*.qcow2
+vm/*.log
+vm/vm-state.json
+
+# The guest's SSH key. It is generated fresh by every image build and opens a
+# shell in a throwaway VM on one machine's loopback - but a private key in a
+# public repository is a habit, not a risk assessment, so it stays out.
+vm/bench_key
+vm/bench_key.pub
+
+# A copy of build-image.sh, taken so the original can be edited while a build is
+# running. bash reads a script incrementally by byte offset, so editing the file
+# it is executing shifts everything below the point it has reached and it resumes
+# mid-command - which cost one eight-minute build that had already succeeded and
+# reported "the builder VM exited 1" on the way out. Copy, then run the copy:
+#   cp vm/build-image.sh vm/.build-image-run.sh
+#   sudo bash vm/.build-image-run.sh
+# It has to live in vm/ rather than /tmp: the script finds the checkout relative
+# to its own location.
+vm/.build-image-run.sh

@@ -111,6 +111,35 @@ for _ in $(seq 20); do
 done
 ip link del "$IFNAME" 2>/dev/null
 
+# BENCH_CAN_TTY short-circuits every bit of discovery below, and exists for the
+# QEMU backend, where none of it can work. Inside the emulated guest the CANable
+# is not a USB device at all: the adapter stays plugged into WINDOWS, and its COM
+# port is relayed byte for byte into a virtio console the guest sees as
+# /dev/hvc0. There is no USB bus to enumerate, no gs_usb driver that could bind
+# to anything, and no /dev/ttyACM* to find - but slcand does not care what kind
+# of character device it is handed, so the slcan path below works unchanged once
+# it is told where to look.
+#
+# Set, it is also a promise the caller has to keep: nothing here can tell a CAN
+# adapter from any other tty, so pointing this at the wrong device would drive
+# slcan framing into whatever is on the other end. Only the launcher sets it, and
+# it sets it to the console it created for exactly this.
+CAN_TTY="${BENCH_CAN_TTY:-}"
+if [ -n "$CAN_TTY" ]; then
+  [ -c "$CAN_TTY" ] || die "BENCH_CAN_TTY=$CAN_TTY is not a character device.
+          That is the console the CAN relay writes into, so without it there is
+          no adapter here at all. Is the VM's virtio-serial console attached?"
+  info "CAN console at $CAN_TTY (relayed from the host's COM port)"
+  if ! slcand -o -c -"$BITRATE_CODE" "$CAN_TTY" "$IFNAME" 2>/dev/null; then
+    warn "slcand failed, retrying"
+    fuser -k "$CAN_TTY" 2>/dev/null; sleep 2
+    slcand -o -c -"$BITRATE_CODE" "$CAN_TTY" "$IFNAME" || die "slcand failed twice on $CAN_TTY"
+  fi
+  sleep 0.5
+  ip link set up "$IFNAME" || die "could not bring up $IFNAME"
+  ok "$IFNAME up at $BITRATE_CODE via slcand on $CAN_TTY"
+fi
+
 # Two firmware families, two completely different bring-up paths:
 #   candleLight / gs_usb  (1d50:606f) -> kernel netdev, configured over netlink
 #   slcan       (16d0:117e)           -> CDC-ACM tty, driven by the slcand daemon
@@ -123,7 +152,7 @@ ip link del "$IFNAME" 2>/dev/null
 # can-dev.ko does not export, so the load fails with eight "Unknown symbol"
 # lines - and the silence meant a candleLight adapter simply never appeared,
 # reported downstream as "no CAN adapter" with nothing pointing at the cause.
-if ! modprobe gs_usb 2>/tmp/bench-gs_usb.err; then
+if [ -z "$CAN_TTY" ] && ! modprobe gs_usb 2>/tmp/bench-gs_usb.err; then
   if grep -q 'can_rx_offload' /tmp/bench-gs_usb.err 2>/dev/null \
      || dmesg 2>/dev/null | tail -40 | grep -q 'gs_usb: Unknown symbol can_rx_offload'; then
     warn "gs_usb will not load on this kernel: its can-dev has no CONFIG_CAN_RX_OFFLOAD."
@@ -137,11 +166,15 @@ if ! modprobe gs_usb 2>/tmp/bench-gs_usb.err; then
 fi
 rm -f /tmp/bench-gs_usb.err
 GS_IF=""
-for n in /sys/bus/usb/drivers/gs_usb/*/net/*; do
-  if [ -e "$n" ]; then GS_IF="$(basename "$n")"; break; fi
-done
+if [ -z "$CAN_TTY" ]; then
+  for n in /sys/bus/usb/drivers/gs_usb/*/net/*; do
+    if [ -e "$n" ]; then GS_IF="$(basename "$n")"; break; fi
+  done
+fi
 
-if [ -n "$GS_IF" ]; then
+if [ -n "$CAN_TTY" ]; then
+  : # already up, above - fall through to the bus check
+elif [ -n "$GS_IF" ]; then
   info "gs_usb adapter detected (netdev $GS_IF)"
   ip link set "$GS_IF" down 2>/dev/null
   if [ "$GS_IF" != "$IFNAME" ]; then

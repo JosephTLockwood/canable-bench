@@ -17,7 +17,19 @@ set -u
 PROJECT_WIN="${PROJECT_WIN:-}"
 BENCH_WIN="${BENCH_WIN:-}"
 [ -n "$PROJECT_WIN" ] || { echo "   [FAIL] PROJECT_WIN is not set. Run setup.ps1 rather than this script directly." >&2; exit 1; }
-[ -n "$BENCH_WIN" ]   || { echo "   [FAIL] BENCH_WIN is not set. Run setup.ps1 rather than this script directly." >&2; exit 1; }
+# BENCH_WIN is required for a FULL setup and not for --natives-only, and the
+# difference is not a relaxation: fetch_natives reads a version out of
+# $PROJECT_WIN's vendordep and downloads two zips from CTRE, and never touches
+# $BENCH_WIN at all. Demanding it anyway made the natives refresh impossible in
+# the QEMU guest, where there is no canable-bench checkout to point at - the wsl/
+# scripts are baked into the image at /opt/bench and there is no /mnt/c for a
+# source tree to live on. A gate that guards nothing on the path it is blocking
+# is not caution, it is a false requirement.
+NATIVES_ONLY=0
+[ "${1:-}" = "--natives-only" ] && NATIVES_ONLY=1
+if [ "$NATIVES_ONLY" = "0" ]; then
+  [ -n "$BENCH_WIN" ] || { echo "   [FAIL] BENCH_WIN is not set. Run setup.ps1 rather than this script directly." >&2; exit 1; }
+fi
 BENCH=/opt/bench
 BENCH_USER="${BENCH_USER:-frc}"
 K="$(uname -r)"
@@ -31,7 +43,7 @@ step() { echo ""; echo "== $*"; }
 
 [ "$(id -u)" = "0" ] || die "must run as root (wsl -u root)"
 [ -d "$PROJECT_WIN/vendordeps" ] || die "no vendordeps/ at $PROJECT_WIN - is that a WPILib project?"
-[ -d "$BENCH_WIN/wsl" ]          || die "canable-bench not found at $BENCH_WIN"
+[ "$NATIVES_ONLY" = "1" ] || [ -d "$BENCH_WIN/wsl" ] || die "canable-bench not found at $BENCH_WIN"
 
 # ---------------------------------------------------------------- natives ---
 fetch_natives() {
