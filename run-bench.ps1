@@ -27,6 +27,8 @@
     -SmokeTest         verify the rig, no GUI, no motion
     -TunerOnly         Tuner X and nothing else - no robot code, no Enable
     -ArmMinutes <n>    how long -TunerOnly stays armed (default 30, 0 = no limit)
+    -WebDS             Enable, OpMode and gamepads in a browser instead of the GUI
+    -WebDSPort <n>     which port to serve it on (default 5809)
     -NoGui             no GUI, and so no Enable (see below)
     -SkipBuild         relaunch the jar you already built
     -BusName <name>    force an interface name
@@ -51,6 +53,22 @@
   lifted off the top, not a new way to energise hardware. (Unmanaged.feedEnable
   alone does NOT do it; see SETUP.md section 6 for the measurements.) It arms the
   bus for 30 minutes and then stops on its own.
+
+  -WebDS is the third answer to the same question, and the one that does not need
+  a window at all. It runs your code exactly as a normal launch does, but Enable,
+  the OpMode dropdown, the live log and the gamepads are served to your browser on
+  http://127.0.0.1:5809/ instead of drawn in the Simulation GUI. It writes the same
+  HAL control word the GUI's Enable button writes, so a motor is as live as it ever
+  was; the browser is the panel, not a viewer.
+
+  The enable is held by the page: close the tab, hide it, put the laptop to sleep
+  or lose the connection and the robot is disabled inside 400 ms. Gamepads come
+  from the browser's own Gamepad API, so nothing is handed to WSL and no virtual
+  pads are created - press a button on a controller to wake it up.
+
+  It exists for the machine where the GUI cannot open, which is every machine in
+  the school-computer edition where the bench runs inside an emulated Linux with
+  no display. It works just as well here.
 
   Ctrl-C stops the robot. Tuner X connects to 127.0.0.1 while it runs.
   Run setup.ps1 once first.
@@ -109,6 +127,19 @@ param(
   # object from one that is being used, and the difference is not visible in the
   # room. 0 disables the limit, loudly.
   [int]$ArmMinutes = 30,
+  # Run the robot with its driver station in a browser instead of in the Simulation
+  # GUI. Same code, same jar, same enable - the control word BenchDS.java writes is
+  # the one libhalsim_gui's Enable button writes - but the panel travels over a TCP
+  # port, which is the one thing that gets out of a headless VM for free.
+  #
+  # It supersedes -NoGui rather than extending it: -NoGui is "no window, and
+  # therefore no Enable at all", and this is "no window, and the Enable is over
+  # here". Asking for both is asking for two different runs, and is refused below.
+  [switch]$WebDS,
+  # 5809 is inside the 5800-5810 block FRC leaves open for team use and is not one
+  # of the ports this bench already occupies (5810 NetworkTables, 1250 Phoenix).
+  # Worth changing only if something else on the machine already has it.
+  [int]$WebDSPort = 5809,
   # No Simulation GUI - and so no Enable either: the HAL control word is written
   # by libhalsim_gui and by nothing else, and halsim_ds_socket is a stub in this
   # alpha that binds no socket. Phoenix gates motor output on that enable state,
@@ -149,6 +180,31 @@ if ($ArmMinutes -lt 0) {
 }
 if ($TunerOnly -and $NoGui) {
   Warn "-NoGui with -TunerOnly does nothing: there is no GUI in this mode anyway."
+}
+# The same rule as -TunerOnly and -SmokeTest, applied to the pair that is easiest
+# to type by accident. Both of these turn the Simulation GUI off, and that is the
+# whole of what they have in common: -NoGui turns the Enable off with it and is
+# for a session that reads and reports, -WebDS moves the Enable to a browser and
+# is for a session that moves something. Silently letting one win would decide,
+# on somebody's behalf, whether this run can drive a motor.
+if ($WebDS -and $NoGui) {
+  Fail "-WebDS and -NoGui ask for opposite runs. -NoGui means there is no Enable
+          anywhere and nothing will move; -WebDS puts the Enable in your browser.
+          Both drop the GUI, which is all they agree on. Pick one."
+}
+if ($WebDS -and $TunerOnly) {
+  Fail "-WebDS and -TunerOnly ask for opposite runs. -TunerOnly runs no robot code
+          at all and holds the enable itself; -WebDS runs yours and hands you the
+          Enable. Pick one."
+}
+if ($WebDS -and $SmokeTest) {
+  # Not fatal: the smoke test's job is to prove the rig, and it does that with no
+  # GUI, no enable and nothing moving. A driver station would be a panel nobody is
+  # standing at during a 25-second automated run.
+  Warn "-WebDS is ignored by -SmokeTest: that run has no Enable and moves nothing."
+}
+if ($WebDS -and ($WebDSPort -lt 1 -or $WebDSPort -gt 65535)) {
+  Fail "-WebDSPort $WebDSPort is outside 1-65535."
 }
 
 if (-not $Project) { $Project = (Get-Location).Path }
@@ -417,7 +473,14 @@ $RunId = [guid]::NewGuid().ToString('N')
 # them: there is no HAL joystick in that mode for anything to read, so a bridge
 # would be a process feeding a socket that feeds virtual devices nothing opens.
 # The bring-up creates none, so there is nothing left behind either.
-$useController = (-not $NoController) -and (-not $TunerOnly)
+#
+# -WebDS takes them out for the opposite reason - it HAS gamepads, and they take a
+# shorter road. The browser reads the pad with the Gamepad API and posts its state
+# to the driver station in the same process as the robot, so the whole chain of
+# XInput -> pad-bridge.ps1 -> TCP -> padd.py -> uinput -> joydev -> GLFW -> the
+# Simulation GUI is replaced by one POST. Nothing to bridge, nothing to create,
+# and no virtual devices left in the distro afterwards.
+$useController = (-not $NoController) -and (-not $TunerOnly) -and (-not $WebDS)
 
 # How many virtual pads bench-up.sh should create - decided HERE, before the
 # bring-up, because bench-up.sh is what creates them and only Windows can see
@@ -926,6 +989,8 @@ if (-not $reportIsOurs) {
     Warn "The server will start, but nothing has verified the wire this session."
   } elseif ($NoGui) {
     Warn "The robot will start, but nothing has verified the wire this session."
+  } elseif ($WebDS) {
+    Warn "The driver station will open, but nothing has verified the wire."
   } else {
     Warn "The GUI will open, but nothing has verified the wire this session."
   }
@@ -940,6 +1005,8 @@ if (-not $reportIsOurs) {
     Warn "The server will start and open the bus, but Tuner X will list nothing."
   } elseif ($NoGui) {
     Warn "The robot will start and open the bus, but nothing is there to answer."
+  } elseif ($WebDS) {
+    Warn "The page's Enable will work, but no motor will move."
   } else {
     Warn "The GUI will open and Enable will work, but no motor will move."
   }
@@ -979,10 +1046,36 @@ if ($TunerOnly) {
   Warn "-NoGui: no Simulation GUI, so there is no Enable - it stays disabled"
   Say  "Phoenix gates motor output on the enable state, so this run reads and"
   Say  "reports but drives nothing. Ctrl-C when you are done."
+} elseif ($WebDS) {
+  # The last thing on the screen before the robot starts, so it says where the
+  # Enable went and what still holds it. The browser is opened below rather than
+  # here, once the launch is actually under way.
+  Say  "OpMode + Enable are in your browser:  http://127.0.0.1:$WebDSPort/"
+  Say  "Gamepads come from the browser too - press a button on one to wake it."
+  Warn "The page holds the enable. Close it, hide it, or let the machine sleep"
+  Say  "and the robot is disabled within 400 ms. So is Ctrl-C here."
 } else {
   Say "OpMode + Enable are in the Simulation GUI window"
 }
 Say "Tuner X: 127.0.0.1"
+
+# Opened before the launch blocks, not after it returns, and on a background timer
+# rather than inline: run-robot.sh has ~250 MB of natives to stage before the JVM
+# even starts, and a browser pointed at a port nothing is listening on yet shows a
+# connection error the student then has to know to reload past. Ten seconds is
+# comfortably past the staging on a warm cache and short enough that nobody sits
+# looking at a blank terminal wondering whether it worked. A page that does open
+# early reconnects on its own - the event stream retries - so the worst case is a
+# few seconds of "connection lost", not a dead tab.
+$browser = $null
+if ($WebDS) {
+  $browser = Start-Job -ArgumentList $WebDSPort -ScriptBlock {
+    param($port)
+    Start-Sleep -Seconds 10
+    Start-Process "http://127.0.0.1:$port/"
+  }
+}
+
 try {
   if ($TunerOnly) {
     # $BusName has already passed the whitelist above (letters, digits, dot, dash,
@@ -990,10 +1083,16 @@ try {
     # here is the same risk as there, which is none. $ArmMinutes is [int] and
     # cannot carry anything that would need quoting at all.
     wsl.exe -d $Distro -- bash -c "TUNER=1 BENCH_BUS='$BusName' BENCH_TUNER_MINUTES=$ArmMinutes BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
+  } elseif ($WebDS) {
+    # $BusName has passed the same whitelist as the -TunerOnly line above, and
+    # $WebDSPort is an [int] that has already been range-checked, so neither can
+    # carry anything that would need quoting inside this bash -c.
+    wsl.exe -d $Distro -- bash -c "WEBDS=1 BENCH_BUS='$BusName' BENCH_WEBDS_PORT=$WebDSPort BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
   } else {
     wsl.exe -d $Distro -- bash -c "NOGUI=$noguiFlag BENCH_CWD='$repoWsl' /opt/bench/run-robot.sh"
   }
 } finally {
+  if ($browser) { Remove-Job -Job $browser -Force -ErrorAction SilentlyContinue }
   # Stopping the bridge is a SAFETY step, not tidying. Closing its socket is what
   # re-centres the virtual pads: padd.py neutralises every axis and button on
   # EVERY device the moment the connection drops. Without it a pad left

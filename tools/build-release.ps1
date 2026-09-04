@@ -97,8 +97,14 @@ if ($Dirty -and $status.Count -gt 0) {
 
 # tools/ and .github/ build the release; they are not part of what gets
 # installed on a bench machine, and dist/ would be self-referential.
+#
+# vm/ is excluded for a different reason: it is not finished. Right now it holds
+# only the prototype that proved the QEMU bench works, complete with absolute
+# paths from the session that produced it, and shipping that to a student bench
+# would be shipping scripts that cannot run. When the school-computer edition has
+# its own installer this needs a rule of its own rather than a wider net here.
 git -C $Repo archive --format=zip --output="$zip" $tree `
-    ':(exclude)tools' ':(exclude).github' ':(exclude)dist'
+    ':(exclude)tools' ':(exclude).github' ':(exclude)dist' ':(exclude)vm'
 if ($LASTEXITCODE -ne 0) { Fail "git archive failed" }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -108,7 +114,12 @@ try {
   $names   = $entries | ForEach-Object { $_.FullName }
 } finally { $archive.Dispose() }
 
-foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl/setup.sh', 'lib/Usb.ps1')) {
+# BenchDS.java and TunerServer.java are on this list for the same reason the shell
+# scripts are: both are compiled at LAUNCH, from source, so a payload missing one
+# builds, installs and runs perfectly until somebody asks for that mode - and then
+# fails on the bench rather than here.
+foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl/setup.sh', 'lib/Usb.ps1',
+                    'wsl/run-robot.sh', 'wsl/BenchDS.java', 'wsl/TunerServer.java')) {
   if ($names -notcontains $need) { Fail "payload is missing $need - check the archive excludes" }
 }
 $modules = @($names | Where-Object { $_ -like 'prebuilt/*.ko' -or $_ -like 'prebuilt/*/*.ko' })
@@ -174,7 +185,8 @@ $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("canable-bench-probe-" + [
 try {
   & $exe --extract-only --dir $probe | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "--extract-only failed" }
-  foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl\setup.sh', 'lib\Usb.ps1')) {
+  foreach ($need in @('setup.ps1', 'run-bench.ps1', 'wsl\setup.sh', 'lib\Usb.ps1',
+                      'wsl\run-robot.sh', 'wsl\BenchDS.java', 'wsl\TunerServer.java')) {
     if (-not (Test-Path -LiteralPath (Join-Path $probe $need))) { Fail "extracted bench is missing $need" }
   }
   # The one thing a Windows ZIP round-trip is most likely to have broken.

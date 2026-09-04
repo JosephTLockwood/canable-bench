@@ -26,10 +26,29 @@ NOGUI="${NOGUI:-0}"
 # work in both modes, and deliberately so. A mode that arms a bus with nothing
 # watching it is the LAST place to start trusting an unverified library set.
 TUNER="${TUNER:-0}"
+# WEBDS=1 launches BenchDS.java, which runs the student's jar exactly as the
+# normal mode does but puts Enable, the OpMode picker and the gamepads on a web
+# page instead of in the Simulation GUI. It is the mode for a machine where the
+# GUI cannot open - a headless VM, which is the whole point of the school-computer
+# edition - and it is what makes -NoGui's "no Enable, ever" stop being the only
+# alternative to a window.
+WEBDS="${WEBDS:-0}"
 # Which bus the server opens, and how long it stays armed. Both come from
 # run-bench.ps1, which has already resolved the name out of the project's source.
 TUNER_BUS="${BENCH_BUS:-}"
 TUNER_MINUTES="${BENCH_TUNER_MINUTES:-30}"
+# The port the web driver station listens on, and the file it tails to fill the
+# log pane. 5809 is inside the 5800-5810 block FRC leaves open for team use and is
+# not one of the ones already spoken for here (5810 NetworkTables, 1250 Phoenix).
+WEBDS_PORT="${BENCH_WEBDS_PORT:-5809}"
+WEBDS_LOG="${BENCH_WEBDS_LOG:-$BENCH/webds.log}"
+# Which address the driver station listens on. Loopback here, because under WSL
+# that is enough - Windows reaches it through WSL2's localhost relay - and it is
+# the address nothing on the network can dial. The QEMU backend overrides it to
+# 0.0.0.0, because slirp's port forward addresses the guest's own IP and cannot
+# reach the guest's loopback at all; that guest network exists only inside the
+# QEMU process, so the wildcard there is reachable from less than this is.
+WEBDS_BIND="${BENCH_WEBDS_BIND:-127.0.0.1}"
 # The robot runs with its working directory set to the student's own repo on the
 # Windows side, so simgui layout, networktables.json and src/main/deploy resolve
 # exactly as they do for a normal desktop simulation. Falls back to the bench.
@@ -53,10 +72,39 @@ if [ "$TUNER" = "1" ] && [ ! -x "$JH/bin/javac" ]; then
   die "no javac in $JH - the Tuner X server is compiled at launch and this
           looks like a JRE rather than a JDK. Re-run setup.ps1."
 fi
+if [ "$WEBDS" = "1" ] && [ ! -x "$JH/bin/javac" ]; then
+  die "no javac in $JH - the web driver station is compiled at launch and this
+          looks like a JRE rather than a JDK. Re-run setup.ps1."
+fi
+if [ "$TUNER" = "1" ] && [ "$WEBDS" = "1" ]; then
+  # Two different programs, one exec. TUNER runs no robot code at all and WEBDS
+  # exists to run it, so there is no reading of "both" that means anything, and
+  # silently preferring one would arm a bus in a mode nobody asked for.
+  die "TUNER=1 and WEBDS=1 together - those are two different programs.
+          -TunerOnly runs no robot code; -WebDS runs yours. Pick one."
+fi
 if [ "$TUNER" = "1" ] && [ -z "$TUNER_BUS" ]; then
   die "TUNER=1 with no BENCH_BUS - nothing said which bus to open.
           Launch this through run-bench.ps1 -TunerOnly, which resolves the name
           out of your own source."
+fi
+if [ "$WEBDS" = "1" ]; then
+  # The web driver station does not open the bus - the robot program does - but it
+  # reports the interface's own frame counters, straight out of
+  # /sys/class/net/<bus>/statistics, and those are the only numbers on that page
+  # which come from the wire rather than from something the bench believes. A
+  # status pane that cannot fetch them would show a healthy-looking dash.
+  [ -n "$TUNER_BUS" ] || die "WEBDS=1 with no BENCH_BUS - nothing said which interface
+          the status pane should be counting frames on.
+          Launch this through run-bench.ps1 -WebDS, which resolves the name out
+          of your own source."
+  case "$WEBDS_PORT" in
+    ''|*[!0-9]*)
+      die "BENCH_WEBDS_PORT='$WEBDS_PORT' is not a whole number.
+          Refusing to guess which port to put the Enable button on." ;;
+  esac
+  [ "$WEBDS_PORT" -ge 1 ] && [ "$WEBDS_PORT" -le 65535 ] \
+    || die "BENCH_WEBDS_PORT=$WEBDS_PORT is outside 1-65535."
 fi
 if [ "$TUNER" = "1" ]; then
   case "$TUNER_MINUTES" in
@@ -188,6 +236,10 @@ if [ "$TUNER" = "1" ]; then
 else
   [ -r "$JAR" ] || die "no robot jar at $JAR
           Build on Windows first:  .\\gradlew.bat shadowJar"
+  if [ "$WEBDS" = "1" ]; then
+    [ -r "$BENCH/BenchDS.java" ] || die "no $BENCH/BenchDS.java
+          The bench did not finish copying itself into WSL. Re-run run-bench.ps1."
+  fi
 fi
 
 # --- are these really the libraries we think they are? ---------------------
@@ -392,6 +444,13 @@ EXT="$LIB/libhalsim_gui.so:$LIB/libhalsim_ds_socket.so"
 # directly, in-process, and an extension that exists to move DriverStation state
 # into a HAL nothing reads would be a moving part with no job.
 [ "$TUNER" = "1" ] && EXT=""
+# Nor does the web driver station, and for a sharper reason than the tuner's. The
+# GUI extension is the thing that cannot start here - a headless VM has no display
+# to open one on, and libhalsim_gui failing to initialise takes the JVM with it -
+# and halsim_ds_socket is the stub that binds no port (SETUP.md section 5). BenchDS
+# writes the control word this file's own header describes, in-process, so both
+# extensions would be moving parts with no job even where they could load.
+[ "$WEBDS" = "1" ] && EXT=""
 for e in $(echo "$EXT" | tr ':' ' '); do
   [ -r "$e" ] || die "halsim extension missing: $e"
 done
@@ -409,6 +468,10 @@ echo ""
 if [ "$TUNER" = "1" ]; then
   echo "   Tuner X: connect to 127.0.0.1, then Control -> ENABLED to drive a device"
   echo "   Ctrl-C here disarms the bus"
+elif [ "$WEBDS" = "1" ]; then
+  echo "   Driver station: http://127.0.0.1:$WEBDS_PORT/  (Enable, OpMode, gamepads)"
+  echo "   Tuner X: connect to 127.0.0.1 while this is running"
+  echo "   Ctrl-C here stops the robot program and disables"
 else
   echo "   Tuner X: connect to 127.0.0.1 while this is running"
   echo "   Ctrl-C here stops the robot program"
@@ -512,6 +575,81 @@ if [ "$TUNER" = "1" ]; then
   # launch, and -TunerOnly would silently run the student's code on an armed bus.
   # That is not a failure mode to leave resting on a shell rule.
   die "exec of the Tuner X server returned - refusing to fall through to the robot"
+fi
+
+if [ "$WEBDS" = "1" ]; then
+  # --- everything this process says, to the terminal AND to a file ------------
+  # The web page's log pane is a tail of $WEBDS_LOG, and it has to be a FILE
+  # rather than a wrapper around java.lang.System.out, because the one line that
+  # proves this session is real - "CANbus Connected: <bus>" - is printed by
+  # Phoenix's native library straight to file descriptor 1 and never passes
+  # through System.out at all. A Java-side tee would show every line except the
+  # one that matters.
+  #
+  # `tee -i`, not plain tee: -i makes it ignore SIGINT, so Ctrl-C at the terminal
+  # reaches java (which disarms and prints "bus DISARMED") while the thing meant
+  # to be writing that message down is still alive to write it. Without -i the
+  # reader dies first and the last words of the session go to a closed pipe.
+  #
+  # This is a redirection-only exec: the shell keeps running, and the java exec
+  # below is still the exec that makes java THIS process, which is what keeps
+  # Ctrl-C reaching it.
+  : > "$WEBDS_LOG" 2>/dev/null || die "cannot write the driver station log at $WEBDS_LOG"
+  exec > >(tee -i "$WEBDS_LOG") 2>&1
+
+  # stdbuf, because the redirection above just turned stdout from a terminal into
+  # a pipe, and that flips libc from line-buffered to 4 KB-block-buffered for
+  # everything the NATIVE libraries print. Phoenix's bus messages would then sit
+  # in a buffer inside the JVM - absent from the page, absent from the terminal,
+  # and arriving in a lump minutes later or not at all. Java's own System.out is
+  # unaffected either way (it writes with write(2) and autoflushes on println);
+  # this is entirely about the C side.
+  #
+  # Verified not to disturb the library path: coreutils 9.4's stdbuf passes the
+  # full path of libstdbuf.so in LD_PRELOAD and leaves LD_LIBRARY_PATH alone.
+  # Older ones overwrote LD_LIBRARY_PATH, which here would unhook the hardware
+  # natives from their dependencies, so this is checked rather than assumed.
+  STDBUF=""
+  if command -v stdbuf >/dev/null 2>&1; then
+    STDBUF="stdbuf -oL -eL"
+  else
+    warn "stdbuf is missing - Phoenix's native output may reach the page late."
+  fi
+
+  # Source-file mode again, and -cp again for the same reason as above: -jar would
+  # ignore the classpath and run the student's Main-Class directly, with no driver
+  # station in the process and therefore no way to enable it. BenchDS reads that
+  # same Main-Class out of the manifest and calls it itself, once the HAL is up and
+  # the OpMode callback is registered.
+  #
+  # -Djava.net.preferIPv4Stack=true is NOT decoration, and it is the difference
+  # between a driver station Windows can open and one it cannot. Java binds
+  # dual-stack sockets by default, so a listener on 127.0.0.1 appears as
+  # `[::ffff:127.0.0.1]:5809` - and WSL2's localhost relay does not forward to
+  # those. Measured on this machine, four listeners on four ports at once:
+  #
+  #     bind          default JVM              with preferIPv4Stack
+  #     loopback      [::ffff:127.0.0.1]  FAIL   127.0.0.1   HTTP 200
+  #     wildcard      *:5809              FAIL   0.0.0.0     HTTP 200
+  #
+  # This is the same shape of problem as the UDP one in SETUP.md section 5: the
+  # relay is narrower than it looks, and the failure is a silent refused
+  # connection rather than anything that names a cause. The flag reaches only Java
+  # sockets - NetworkTables and Phoenix's diagnostics server are native and were
+  # binding IPv4 already - so nothing else in the process notices.
+  CTR_TARGET=Hardware \
+  LD_LIBRARY_PATH="$LIB" \
+  BENCH_WEBDS_LOG="$WEBDS_LOG" \
+  BENCH_WEBDS_BIND="$WEBDS_BIND" \
+  exec $RUNNER $STDBUF "$JH/bin/java" \
+    -Djava.net.preferIPv4Stack=true \
+    -Djava.library.path="$LIB" \
+    --add-opens java.base/jdk.internal.vm=ALL-UNNAMED \
+    --add-opens java.base/java.lang=ALL-UNNAMED \
+    --enable-native-access=ALL-UNNAMED \
+    -cp "$JAR" \
+    "$BENCH/BenchDS.java" "$WEBDS_PORT" "$TUNER_BUS" "$JAR"
+  die "exec of the web driver station returned - refusing to fall through"
 fi
 
 CTR_TARGET=Hardware \

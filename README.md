@@ -47,6 +47,7 @@ than the current directory.
 | `setup.ps1` | One-time machine setup. Idempotent. |
 | `run-bench.ps1` | Build on Windows, then run against hardware. |
 | `run-bench.ps1 -TunerOnly` | Tuner X and nothing else: no robot code, no Enable. |
+| `run-bench.ps1 -WebDS` | Your code, with Enable, OpMode and gamepads in a browser. No GUI. |
 | `run-bench.ps1 -SmokeTest` | Verify the rig. No GUI, no motion. |
 | `run-bench.ps1 -NoController` | Skip the gamepads. They are streamed in by default. |
 | `run-bench.ps1 -Pads 4` | Reserve four joysticks for pads plugged in later. |
@@ -70,10 +71,13 @@ wsl/
   bench-up.sh      reinstalls modules, brings up the bus, reports what answered
   stage.sh         installs the Windows-built jar; refreshes Linux natives
   run-robot.sh     overlays hardware natives and launches the jar - or, with
-                   TUNER=1, TunerServer.java instead of it
+                   TUNER=1 or WEBDS=1, one of the two .java files below instead
   TunerServer.java -TunerOnly: diagnostics server + the enable, no robot code.
                    Compiled at launch, straight from source
+  BenchDS.java     -WebDS: a driver station with no window. Runs your jar in its
+                   own JVM and serves Enable, OpMode, log and pads to a browser
   padd.py          virtual gamepads: uinput devices fed by pad-bridge.ps1
+                   (not used by -WebDS, which reads pads in the browser)
 prebuilt/<kernel>/ stripped kernel modules, so most machines skip the build
 reference/
   BenchAuto.java   optional @Autonomous that MOVES a real arm - 3 V for 0.6 s
@@ -81,6 +85,8 @@ reference/
 tools/             builds the release exe. Not shipped inside it.
   BenchInstaller.cs  the self-extracting installer
   build-release.ps1  packs the repo into it and cuts the GitHub release
+  check-webds-page.js  asserts BenchDS.java's gamepad mapping against a stub DOM.
+                   Optional; needs node, which nothing else here does
 ```
 
 ## Cutting a release

@@ -255,6 +255,8 @@ enable state, so a disabled robot reads telemetry fine and moves nothing.
 | `-SmokeTest` | Verify the rig, no GUI, no motion |
 | `-TunerOnly` | Tuner X only: no robot code, no GUI, and the bus armed. [Section 6](#6-tuner-x) |
 | `-ArmMinutes <n>` | How long `-TunerOnly` stays armed. Default 30; `0` removes the limit |
+| `-WebDS` | Your code, with Enable/OpMode/gamepads in a **browser** instead of the GUI. [Below](#the-driver-station-in-a-browser--webds) |
+| `-WebDSPort <n>` | Which port to serve it on. Default 5809 |
 | `-NoGui` | No Simulation GUI — and therefore no **Enable** at all. See below |
 | `-SkipBuild` | Skip the Windows build; launch the jar already in `build\libs` |
 | `-BusName can1` | Force an interface name instead of auto-detecting |
@@ -278,6 +280,161 @@ particular question. A gamepad alongside it has nothing to
 drive: `halsim_gui` is the only extension that enumerates a joystick and pumps
 its state into the HAL, and `-NoGui` does not load it, so the pads are never
 read at all.
+
+### The driver station in a browser: `-WebDS`
+
+```powershell
+C:\path\to\canable-bench\run-bench.ps1 -WebDS
+```
+
+Your code runs exactly as it does on a normal launch. What changes is where the
+driver station is: **Enable, the OpMode dropdown, the live log and the gamepads
+are served to your browser** on `http://127.0.0.1:5809/`, and no Simulation GUI
+opens. The bench opens the page for you about ten seconds in.
+
+This is not a viewer. The page's Enable writes the **same HAL control word** the
+GUI's Enable button writes — one 64-bit word carrying the OpMode hash, the robot
+mode, and the enabled / e-stop / DS-attached bits — so a motor is exactly as live
+as it ever was. `wsl/BenchDS.java` is the whole of it: it brings the HAL up,
+registers the OpMode-options callback, starts a small `com.sun.net.httpserver`
+server, and then calls your jar's own `Main-Class` by reflection, so the robot
+runs *inside* the driver station's process rather than beside it.
+
+**It exists for the machine where the GUI cannot open.** That is every machine in
+the school-computer edition, where the bench runs inside an emulated Linux with no
+display at all. It works just as well here, and it is the third answer to the
+question `-NoGui` and `-TunerOnly` answer differently:
+
+| | runs your code | has an Enable | needs a window |
+|---|---|---|---|
+| normal | yes | yes, in the GUI | yes |
+| `-NoGui` | yes | **no** | no |
+| `-TunerOnly` | no | yes, held by the bench | no |
+| `-WebDS` | yes | yes, in the browser | no |
+
+#### What holds the enable up
+
+A heartbeat from the page, and nothing else. The browser POSTs fifty times a
+second while enabled; **400 ms of silence disables the robot and centres every
+joystick**, and it does not matter why the beats stopped — tab closed, laptop
+asleep, browser crashed, Wi-Fi gone, student walked off. The page also disables
+deliberately when it stops being visible, which is the same rule the real FRC
+Driver Station applies to its own window losing focus: a driver station you cannot
+see is one you are not driving.
+
+Three separate things stop a motor here, and only the first is code:
+
+1. the heartbeat watchdog, at 400 ms;
+2. the Phoenix enable lease — `Unmanaged.feedEnable` is good for 100 ms, so
+   anything that stops the process at all takes the actuators down within a tenth
+   of a second, with no Java needing to run;
+3. Ctrl-C in the terminal, which disables whatever the browser thinks.
+
+Enable is **owned**: whichever page most recently pressed it holds it, and
+heartbeats from any other tab are ignored, so a forgotten second tab cannot keep a
+bus armed behind your back. Disable and E-stop are never ownership-checked — any
+tab, any time — because the one thing a second window must always be able to do is
+stop the robot. E-stop **latches**; clearing it is a deliberate second click, and
+an Enable while it is latched is refused.
+
+The port is bound to loopback and there is no authentication of any kind: the
+Enable button is a POST with no credential. Do not forward it.
+
+#### The gamepads, and the trap in them
+
+Pads come from the browser's own Gamepad API. Nothing is handed to WSL, no virtual
+devices are created, and `padd.py`, uinput, joydev and `pad-bridge.ps1` are all out
+of the picture in this mode — the whole chain is one POST. Press a button on a
+controller to wake it; browsers hide a gamepad until it is used.
+
+**Which `Joystick[]` a pad drives** defaults to the browser's own slot, which is
+stable for the life of a connection and is not reused while a pad still holds it —
+so unplugging the pad on `Joystick[0]` leaves `Joystick[1]` where it was. That is
+the property [`INDEX N IS XINPUT SLOT N`](#which-pad-is-which) was protecting. It
+is *not* the XInput slot, though: no browser exposes that. Where the two disagree,
+the dropdown beside each pad is how you say which you meant.
+
+Now the trap, which cost nothing here only because it was found before a bench
+session. **This WPILib alpha ships two Xbox-shaped controller classes that read the
+same six HAL axes in different orders**, and your code has already picked one by
+which class it imported:
+
+| | axis 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| `NiDsXboxController` | LX | LY | **LT** | **RT** | **RX** | **RY** |
+| `Gamepad` | LX | LY | **RX** | **RY** | **LT** | **RT** |
+
+Their buttons disagree too — `NiDsXboxController` has LeftBumper at 4 where
+`Gamepad` has Back, and `Gamepad` carries a Guide button and four D-pad buttons
+that `NiDsXboxController` has no numbers for at all. Six axes cannot serve both.
+Pick the wrong one and **nothing errors: the right stick drives the triggers.**
+
+The page defaults to the `NiDsXboxController` order, and that is not a preference.
+It is what the Simulation GUI writes when **Map gamepad** is ticked, which is what
+this bench has always delivered and what the workshop code reads
+(`CommandNiDsXboxController`). A `-WebDS` run whose sticks meant something
+different from a GUI run would be the worst kind of difference between the two
+modes — silent, and only visible on the hardware. The dropdown at the bottom of the
+gamepad panel switches to the `Gamepad` layout, takes effect on the next 20 ms
+tick, is remembered in the browser, and is written into the log so a session where
+the pad did the wrong thing can be diagnosed afterwards.
+
+Both mappings are asserted rather than believed. `tools/check-webds-page.js` runs
+the page's own script against a stub DOM and a synthetic pad and checks every axis
+and button lands where it should; run it after touching the table.
+
+#### What was measured
+
+On the WSL bench, against a Talon FX over the CANable at 1 Mbit:
+
+| | |
+|---|---|
+| DS control tick | **20.15 ms mean, 20.18 ms worst** (asking for 20) |
+| CAN frames in the session | 50,618 rx / 15,828 tx, **0 errors, 0 drops, 0 missed** |
+| Enable → robot mode | `TELEOPERATED`, from the browser |
+| Heartbeat stops → disabled | at 400 ms, joysticks centred, and it stays off |
+| Ctrl-C | `bus DISARMED`, Phoenix shut down cleanly |
+
+And on the wire, which is the only evidence that counts. Capturing `candump` for
+five seconds either side of pressing Enable, with the left trigger held at 80%:
+
+| CAN ID | disabled | enabled |
+|---|---|---|
+| `000401BF` — CTRE's enable broadcast | `34 00 80 …` | **`35 00 80 …`** |
+| `02041D9F` — device `0x1F` = **Talon FX 31** | absent | **428 frames**, `00 02 77 01 …` |
+
+The first row is the Driver Station enable bit flipping because a button in a
+browser was clicked. The second is the whole chain in one line: the browser's
+Gamepad API → an HTTP POST → HAL joystick axis 2 → `leftTrigger()` →
+`arm.runFast()` → a frame on the wire addressed to the arm's Talon.
+
+#### Two findings worth keeping
+
+**Java's dual-stack sockets are invisible to WSL2's localhost relay.** Java binds
+IPv6 dual-stack by default, so a listener on `127.0.0.1` appears as
+`[::ffff:127.0.0.1]:5809` — and Windows cannot reach it. Measured with four
+listeners on four ports at once:
+
+| bind | default JVM | with `-Djava.net.preferIPv4Stack=true` |
+|---|---|---|
+| loopback | `[::ffff:127.0.0.1]` — **refused** | `127.0.0.1` — HTTP 200 |
+| wildcard | `*:5809` — **refused** | `0.0.0.0` — HTTP 200 |
+
+This is the same shape of problem as [the UDP one below](#why-there-is-no-driver-station-shortcut-checked-not-assumed):
+the relay is narrower than it looks, and the failure is a silently refused
+connection that names no cause. `run-robot.sh` passes the flag. It reaches only
+Java sockets — NetworkTables and Phoenix's diagnostics server are native and were
+binding IPv4 already.
+
+**The log pane is a tail of a file, not a wrapper around `System.out`.** The one
+line that proves a session is real — `CANbus Connected: canivore` — is printed by
+Phoenix's native library straight to file descriptor 1 and never passes through
+`java.lang.System.out`, so a Java-side tee would show every line except the one
+that matters. `run-robot.sh` sends the whole process through `tee -i` instead
+(`-i` so Ctrl-C reaches the JVM while the thing writing its last words down is
+still alive), and `stdbuf -oL -eL` with it, because redirecting stdout into a pipe
+flips libc from line-buffered to 4 KB-block-buffered for everything the native
+libraries print.
 
 ### From inside VS Code, without a terminal
 
@@ -534,6 +691,15 @@ on this bench rather than inferred:
 The 2027 FIRST Driver Station itself is real and shipping — that part is fine. It
 is the simulation-side plumbing that is not there yet, and 2027's move to
 SystemCore replaces the robot↔DS transport, so the 2026 DS is not a fallback.
+
+**So the bench grew its own.** All three obstacles above are about a *protocol* —
+a DS process talking to a robot process over a socket that is either a stub, or
+UDP that WSL will not carry, or too narrow to describe an OpMode. None of them
+applies to a driver station that is already inside the robot's JVM and writes the
+HAL control word directly, which is what `wsl/BenchDS.java` does and what
+[`-WebDS`](#the-driver-station-in-a-browser--webds) runs. It is the Simulation
+GUI's Enable button with the window taken off and a browser put on instead, and it
+is measured against a Talon FX there rather than reasoned about here.
 
 **Do not try `networkingMode=mirrored` to fix the localhost problem.** On this
 Windows build (25H2, 26200.9168, with `fse.sys` 10.0.26100.8972 from KB5121003)
