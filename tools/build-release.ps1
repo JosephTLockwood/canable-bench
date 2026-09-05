@@ -463,6 +463,15 @@ Head "publish"
 $ghCmd = Get-Command gh.exe -ErrorAction SilentlyContinue
 if (-not $ghCmd) { Fail "gh.exe is not on PATH - install the GitHub CLI, or upload $exe by hand" }
 $gh = $ghCmd.Source
+
+# The same trap the -Dirty block documents for `git stash create`, and it bit
+# here too: under $ErrorActionPreference='Stop', PowerShell 5.1 turns anything a
+# native command writes to STDERR into a TERMINATING error. `gh release view` on
+# a version that does not exist yet says "release not found" on stderr - the
+# expected answer for every new release - and the script died on it. Every gh
+# call below is checked by $LASTEXITCODE, which is the right test for a native
+# command, so the preference is lowered for the rest of this section.
+$ErrorActionPreference = 'Continue'
 if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -Version, e.g. -Version v0.4.0" }
 if ($CheckOnly) { Fail "-CheckOnly builds an exe with placeholder checksums. It cannot be published." }
 
