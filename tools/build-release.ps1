@@ -455,7 +455,14 @@ if (-not $Publish) {
 }
 
 Head "publish"
-if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "gh is not on PATH - install the GitHub CLI, or upload $exe by hand" }
+# gh.exe by name, and then by full path. PowerShell resolves a bare `gh` to ANY
+# file called gh on the PATH before it tries gh.exe, and a stray zero-byte
+# C:\Windows\System32\gh - a mistyped redirect, most likely - made it fail with
+# "Cannot run a document in the middle of a pipeline" on a machine where the
+# GitHub CLI was installed and working from every other shell.
+$ghCmd = Get-Command gh.exe -ErrorAction SilentlyContinue
+if (-not $ghCmd) { Fail "gh.exe is not on PATH - install the GitHub CLI, or upload $exe by hand" }
+$gh = $ghCmd.Source
 if ($Version -match 'dev') { Fail "refusing to publish '$Version'. Pass a real -Version, e.g. -Version v0.4.0" }
 if ($CheckOnly) { Fail "-CheckOnly builds an exe with placeholder checksums. It cannot be published." }
 
@@ -468,16 +475,16 @@ if ($CheckOnly) { Fail "-CheckOnly builds an exe with placeholder checksums. It 
 # and is not uploaded on its own.
 $upload = @($exe) + $vmAssetFiles
 
-gh release view $Version --repo $Slug 2>$null | Out-Null
+& $gh release view $Version --repo $Slug 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {
   if (-not $Force) { Fail "release $Version already exists. Re-run with -Force to replace its assets." }
   Warn "replacing the assets on the existing $Version release"
-  gh release upload $Version @upload --clobber --repo $Slug
+  & $gh release upload $Version @upload --clobber --repo $Slug
   if ($LASTEXITCODE -ne 0) { Fail "upload failed" }
 } else {
-  gh release create $Version @upload --repo $Slug `
+  & $gh release create $Version @upload --repo $Slug `
      --title "canable-bench $Version" --notes-file $notes
   if ($LASTEXITCODE -ne 0) { Fail "release create failed" }
 }
 Ok "published $Version"
-gh release view $Version --repo $Slug --json url --jq .url
+& $gh release view $Version --repo $Slug --json url --jq .url
